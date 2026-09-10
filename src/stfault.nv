@@ -1,0 +1,103 @@
+// stfault.nv — the ten ways a statistic has no answer.
+//
+// ONE ERROR TYPE FOR THE WHOLE PACKAGE, like the two packages below it
+// on this tier.  Every failure here is one of three things: the sample
+// cannot support the statistic (empty, constant, too short), the
+// parameter is outside the distribution's domain (a negative standard
+// deviation, a probability above 1), or the distribution and the
+// question do not match (a density from a discrete distribution, a mass
+// from a continuous one).
+//
+// WHY A CONSTANT SAMPLE IS AN ERROR AND NOT A NaN.  `StNoVariance` is
+// the one worth arguing.  A correlation of a constant column is 0/0,
+// and scipy answers NaN with a warning nobody reads.  A notebook that
+// correlates thirty columns pairwise and gets one NaN back has a
+// silently wrong report; a notebook that gets an error naming the
+// column has a bug it can fix.  So this package refuses, and a caller
+// who genuinely wants NaN can write it.
+//
+// `StArrayFault` IS THE SEAM WITH ndarray-nv, on exactly dataframe-nv's
+// terms: the `NdFault` is carried whole rather than restated, so a
+// shape mistake reports the array's own reason and a caller who only
+// calls `message()` never has to know there are two enums.
+
+// What a statistic could not answer, and why.
+//
+// ```novo
+// use stfault
+//
+// fn main() [io]
+//     let e = StEmptySample("mean")
+//     println(e.message())
+// ```
+pub enum StFault
+    // A statistic over no values at all.  `what` names it, because
+    // "empty" reads very differently for a mean than for a two-sample
+    // test where only one side was empty.
+    StEmptySample(what: Str)
+    // A sample with fewer values than the statistic needs.  A sample
+    // variance needs two, a skew needs three, a paired test needs one
+    // pair.
+    StSampleTooSmall(what: Str, want: Int, got: Int)
+    // Every value in the sample is the same, so the statistic divides
+    // by zero.  Refused rather than answered NaN — see the module
+    // comment.
+    StNoVariance(what: Str)
+    // Two samples that had to be the same length and were not: a
+    // paired test, a correlation, a covariance.
+    StLengthMismatch(left: Int, right: Int)
+    // A sample that is not a rank-1 array.  A matrix is not a sample,
+    // and flattening one quietly is how a column-wise statistic
+    // becomes a whole-table statistic without anybody noticing.  The
+    // exception is `sttest.chi_squared_independence`, which wants a
+    // rank-2 contingency table and says so.
+    StNotVector(what: Str, rank: Int)
+    // A distribution parameter outside its domain: a standard
+    // deviation at or below zero, a negative rate, a `p` outside
+    // `[0, 1]`, degrees of freedom at or below zero, a uniform whose
+    // low bound is not below its high one.
+    StBadParameter(what: Str, value: Float)
+    // A probability argument outside `[0, 1]` — for `quantile`, whose
+    // input IS a probability, and for the tail of a test.
+    StBadProbability(p: Float)
+    // A quantile level outside `[0, 1]`.  Split from
+    // `StBadProbability` because the fix is different: one is a
+    // parameter of the distribution, the other is what was asked of
+    // the sample.
+    StBadQuantile(q: Float)
+    // A density asked of a discrete distribution, or a mass asked of a
+    // continuous one.  `support` is how a caller finds out which they
+    // hold before asking.
+    StWrongSupport(what: Str)
+    // The array arithmetic underneath said no.  The `NdFault` is
+    // carried whole rather than restated.
+    StArrayFault(cause: NdFault)
+
+// The rule every `StFault` is printed by: name the statistic, and print
+// the number that was out of range.
+//
+// `Result<T, E>` requires `E: Error` (SPEC § 3.4), so this impl is what
+// makes every fallible signature in the package spellable.
+impl Error for StFault
+    fn message(self) -> Str
+        match self
+            StEmptySample(what)               =>
+                "${what} of an empty sample has no value"
+            StSampleTooSmall(what, want, got) =>
+                "${what} needs ${want} value(s) and the sample has ${got}"
+            StNoVariance(what)                =>
+                "${what} is undefined for a sample whose values are all equal"
+            StLengthMismatch(left, right)     =>
+                "two samples of ${left} and ${right} value(s) cannot be paired"
+            StNotVector(what, rank)           =>
+                "${what} needs a sample, not an array of rank ${rank}"
+            StBadParameter(what, value)       =>
+                "${what} is not a legal parameter at ${value}"
+            StBadProbability(p)               =>
+                "a probability of ${p} is outside 0 to 1"
+            StBadQuantile(q)                  =>
+                "a quantile of ${q} is outside 0 to 1"
+            StWrongSupport(what)              =>
+                "${what} does not apply to this distribution"
+            StArrayFault(cause)               =>
+                "the array underneath: ${cause.message()}"

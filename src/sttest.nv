@@ -1,0 +1,338 @@
+// sttest.nv — the hypothesis tests a notebook runs, as values.
+//
+// A TEST RETURNS A VALUE AND NEVER PRINTS.  `StTestResult` carries the
+// statistic, the degrees of freedom and the p-value, plus the tail and
+// the reference distribution — and the caller decides whether that
+// becomes a line of text, a row of a frame, or a branch.  A library
+// does not print (`docs/publishing.md`, § Design), and a test that
+// printed "p = 0.03, significant" would be deciding the caller's
+// threshold as well as their output format.
+//
+// THERE IS NO `significant` FUNCTION AND NO ALPHA ARGUMENT, on purpose.
+// `r.p_value < 0.05` is one comparison the caller writes at the call
+// site, where the threshold is visible and reviewable.  A `significant`
+// helper would put a 0.05 default inside a library and let it be the
+// answer nobody looked at.
+//
+// THE REFERENCE DISTRIBUTION IS IN THE RESULT.  A p-value is the tail
+// of a specific distribution at the statistic, and carrying that
+// distribution back means the caller can recompute the p-value at
+// another tail, plot the reference curve beside the statistic, or check
+// the degrees of freedom against what they expected.  It costs one enum
+// field and turns a number into something a reader can audit.
+//
+// `df` IS A FLOAT.  Welch's two-sample t test produces fractional
+// degrees of freedom, and the chi-squared tests produce whole ones; one
+// field with the wider type beats two fields or a rounded number.  For
+// the KS tests, which have no degrees of freedom, it is the sample
+// size — the quantity the distribution of the statistic depends on —
+// and the doc comment there says so rather than leaving a zero.
+//
+// WHAT IS NOT HERE: ANOVA, the Mann-Whitney U, the Wilcoxon signed
+// rank, Shapiro-Wilk, and anything with more than two samples.  The
+// measured subset is the t tests, the chi-squared tests and the KS
+// tests; the rest wait for a notebook that is blocked.
+
+// Which alternative a test is against.
+//
+// ```novo
+// use sttest
+//
+// fn main() [io]
+//     println("${StTwoSided == StTwoSided}")
+// ```
+pub enum StTail
+    // The alternative is "different", in either direction.  The
+    // default a notebook means when it does not say, and the one that
+    // does not let a person pick a direction after seeing the data.
+    StTwoSided
+    // The alternative is "smaller": the p-value is the LOWER tail.
+    StLower
+    // The alternative is "larger": the p-value is the UPPER tail.
+    StUpper
+
+// What a test answers with.
+//
+// ```novo
+// use sttest
+//
+// fn main() [io]
+//     match ndfloat.of_list([1.0, 2.0, 3.0], [3])
+//         Ok(s)  =>
+//             match sttest.t_one_sample(s, 0.0, StTwoSided)
+//                 Ok(r)  => println("t = ${r.statistic}, p = ${r.p_value}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub struct StTestResult
+    // The test statistic itself.  Its sign carries the direction for
+    // the t tests; for the chi-squared and KS tests it is
+    // non-negative.
+    statistic: Float
+    // The degrees of freedom.  Fractional for Welch's test; for the KS
+    // tests, where there are none, this is the effective sample size
+    // the statistic's distribution depends on, and each of those doc
+    // comments says which number it is.
+    df: Float
+    // The probability of a statistic at least this extreme, under the
+    // null hypothesis and at the tail asked for.  Between 0 and 1.
+    p_value: Float
+    // The tail the p-value was computed at, carried back so that a
+    // result read later says what question it answered.
+    tail: StTail
+    // The distribution the statistic was compared against.  Carried so
+    // that the p-value can be recomputed, plotted or checked — see the
+    // module comment.
+    reference: StDist
+
+// Whether one sample's mean differs from a known value.
+//
+// The statistic is `(mean - mu0) / (sd / sqrt(n))` with the SAMPLE
+// standard deviation — `ddof` 1, which is what a t test means — and it
+// is compared against Student's t with `n - 1` degrees of freedom.
+//
+// `StSampleTooSmall` below two values, where there is no sample
+// standard deviation, and `StNoVariance` for a constant sample, where
+// the denominator is zero.
+//
+// ```novo
+// use sttest
+//
+// fn main() [io]
+//     match ndfloat.of_list([5.1, 4.9, 5.3, 5.0], [4])
+//         Ok(s)  =>
+//             match sttest.t_one_sample(s, 5.0, StTwoSided)
+//                 Ok(r)  => println("${r.df}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn t_one_sample(sample: NdFloat, mu0: Float, tail: StTail) -> Result<StTestResult, StFault>
+    todo("stats-nv.sttest.t_one_sample")
+
+// Whether two independent samples have different means.
+//
+// `equal_variance` picks the test, and the two are genuinely different
+// tests rather than an option on one:
+//
+//   true    STUDENT'S t.  Pools the two variances and uses
+//           `n1 + n2 - 2` degrees of freedom.  Right when the two
+//           populations really do have the same spread.
+//   false   WELCH'S t.  Does not pool, and the degrees of freedom are
+//           the Welch-Satterthwaite approximation — fractional, which
+//           is why `df` is a Float.
+//
+// scipy's `ttest_ind` defaults to `true` and its documentation
+// recommends `false`; this package makes the caller choose, because
+// the assumption is the thing a reader of the notebook needs to see.
+// The two samples do NOT have to be the same length.
+//
+// ```novo
+// use sttest
+//
+// fn main() [io]
+//     match ndfloat.of_list([1.0, 2.0, 3.0], [3])
+//         Ok(a)  =>
+//             match sttest.t_two_sample(a, a, false, StTwoSided)
+//                 Ok(r)  => println("${r.statistic}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn t_two_sample(left: NdFloat, right: NdFloat, equal_variance: Bool,
+                    tail: StTail) -> Result<StTestResult, StFault>
+    todo("stats-nv.sttest.t_two_sample")
+
+// Whether the differences between paired observations have a non-zero
+// mean.
+//
+// The one-sample test on the differences, and it is a separate function
+// because getting it wrong — running the two-sample test on paired data
+// — is the commonest mistake in this corner and one an API can prevent
+// by naming both.  `StLengthMismatch` when the two do not pair up.
+//
+// ```novo
+// use sttest
+//
+// fn main() [io]
+//     match ndfloat.of_list([1.0, 2.0, 3.0], [3])
+//         Ok(before) =>
+//             match sttest.t_paired(before, before, StTwoSided)
+//                 Ok(r)  => println("${r.p_value}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn t_paired(before: NdFloat, after: NdFloat, tail: StTail) -> Result<StTestResult, StFault>
+    todo("stats-nv.sttest.t_paired")
+
+// Whether observed counts differ from expected ones.
+//
+// Pearson's goodness-of-fit statistic, `sum((o - e)^2 / e)`, against
+// chi-squared with `k - 1 - ddof` degrees of freedom — `ddof` being how
+// many parameters were estimated from the same data, which is 0 when
+// the expected counts came from a hypothesis rather than from a fit.
+//
+// Always the UPPER tail: the statistic is a squared distance, so only
+// large values are evidence against the null and there is no
+// direction to choose.  That is why this one takes no `StTail`, and
+// the result carries `StUpper`.
+//
+// `StLengthMismatch` when the two do not line up, `StBadParameter` for
+// an expected count at or below zero, which the division cannot take.
+//
+// ```novo
+// use sttest
+//
+// fn main() [io]
+//     match ndfloat.of_list([10.0, 20.0, 30.0], [3])
+//         Ok(observed) =>
+//             match sttest.chi_squared_fit(observed, observed, 0)
+//                 Ok(r)  => println("${r.statistic}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn chi_squared_fit(observed: NdFloat, expected: NdFloat,
+                       ddof: Int) -> Result<StTestResult, StFault>
+    todo("stats-nv.sttest.chi_squared_fit")
+
+// Whether two categorical variables are independent, from their
+// contingency table.
+//
+// `table` is rank 2: rows are one variable's categories and columns the
+// other's, and the cells are counts.  The expected counts are the row
+// and column totals over the grand total, so nothing is passed in, and
+// the degrees of freedom are `(rows - 1) * (cols - 1)`.
+//
+// The one function in this package that wants a rank-2 array, and the
+// exception `stfault`'s `StNotVector` mentions.  Upper tail, for
+// `chi_squared_fit`'s reason.  `StNotVector` for a rank that is not 2,
+// and `StEmptySample` for a table with a zero row or column total,
+// where an expected count would be zero.
+//
+// ```novo
+// use sttest
+//
+// fn main() [io]
+//     match ndfloat.of_list([10.0, 20.0, 30.0, 40.0], [2, 2])
+//         Ok(table) =>
+//             match sttest.chi_squared_independence(table)
+//                 Ok(r)  => println("${r.df}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn chi_squared_independence(table: NdFloat) -> Result<StTestResult, StFault>
+    todo("stats-nv.sttest.chi_squared_independence")
+
+// Whether a sample could have come from a named distribution.
+//
+// The Kolmogorov-Smirnov statistic: the largest gap between the
+// sample's empirical cumulative distribution and the reference's, over
+// every value in the sample.  Distribution-free, which is what makes it
+// worth having — the same statistic works against any continuous
+// reference.
+//
+// `StWrongSupport` for a discrete reference: the test's null
+// distribution assumes a continuous one, and running it against a
+// binomial gives a p-value that is wrong in a direction nobody
+// remembers.
+//
+// `df` in the result is the SAMPLE SIZE, not a degrees of freedom —
+// this test has none, and the sample size is what the statistic's
+// distribution depends on.  Upper tail, because the statistic is a
+// distance.
+//
+// ```novo
+// use sttest
+//
+// fn main() [io]
+//     match ndfloat.of_list([0.1, 0.5, 0.9], [3])
+//         Ok(s)  =>
+//             match sttest.ks_one_sample(s, StUniform(0.0, 1.0))
+//                 Ok(r)  => println("${r.statistic}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn ks_one_sample(sample: NdFloat, reference: StDist) -> Result<StTestResult, StFault>
+    todo("stats-nv.sttest.ks_one_sample")
+
+// Whether two samples could have come from the same distribution.
+//
+// The largest gap between the two empirical cumulative distributions.
+// The two samples need not be the same length, and neither needs a
+// named distribution — which is what a notebook comparing this month
+// against last month actually has.
+//
+// `df` in the result is the EFFECTIVE sample size
+// `n1 * n2 / (n1 + n2)`, which is the quantity the statistic's null
+// distribution depends on.  Upper tail.
+//
+// The reference in the result is the asymptotic Kolmogorov
+// distribution, which is not one of `StDist`'s six — so it is reported
+// as the chi-squared standing in for it in the p-value computation, and
+// a caller who needs the exact small-sample p-value should say so on
+// the filing rather than trust this one below about 20 values a side.
+//
+// ```novo
+// use sttest
+//
+// fn main() [io]
+//     match ndfloat.of_list([0.1, 0.5, 0.9], [3])
+//         Ok(a)  =>
+//             match sttest.ks_two_sample(a, a)
+//                 Ok(r)  => println("${r.p_value}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn ks_two_sample(left: NdFloat, right: NdFloat) -> Result<StTestResult, StFault>
+    todo("stats-nv.sttest.ks_two_sample")
+
+// The same result's p-value recomputed at another tail.
+//
+// What carrying the reference distribution buys: a caller who ran a
+// two-sided test and then wants the one-sided p-value does not rerun
+// the test, and cannot get a different statistic by accident.
+//
+// `StWrongSupport` for a result whose test has only one meaningful tail
+// — the chi-squared and KS tests — because asking for the lower tail of
+// a squared distance is a question with no interpretation, and
+// answering it would be worse than refusing.
+//
+// ```novo
+// use sttest
+//
+// fn main() [io]
+//     match ndfloat.of_list([5.1, 4.9, 5.3], [3])
+//         Ok(s)  =>
+//             match sttest.t_one_sample(s, 5.0, StTwoSided)
+//                 Ok(r)  =>
+//                     match sttest.at_tail(r, StUpper)
+//                         Ok(u)  => println("${u.p_value}")
+//                         Err(e) => println(e.message())
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn at_tail(r: StTestResult, tail: StTail) -> Result<StTestResult, StFault>
+    todo("stats-nv.sttest.at_tail")
+
+// The interval that would contain the sample's mean `level` of the
+// time, under the t distribution.
+//
+// Two numbers, low then high, as a rank-1 array — the companion a
+// t test's p-value is nearly useless without, because a p-value says
+// whether a difference is distinguishable from zero and an interval
+// says how big it might be.
+//
+// `level` is the coverage — 0.95 for the usual one —  and
+// `StBadProbability` for a level outside `(0, 1)`.
+//
+// ```novo
+// use sttest
+//
+// fn main() [io]
+//     match ndfloat.of_list([5.1, 4.9, 5.3, 5.0], [4])
+//         Ok(s)  =>
+//             match sttest.mean_interval(s, 0.95)
+//                 Ok(ci) => println("${ndfloat.to_list(ci)}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn mean_interval(sample: NdFloat, level: Float) -> Result<NdFloat, StFault>
+    todo("stats-nv.sttest.mean_interval")

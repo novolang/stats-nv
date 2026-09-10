@@ -1,0 +1,368 @@
+// sttest_tests.nv — the API suite for the hypothesis tests, and for
+// sampling from handed-in entropy.
+//
+// RED ON PURPOSE: every body is a `todo()`, so each assertion reaches
+// `not implemented: stats-nv.<module>.<fn>`.
+//
+// Two things are being pinned down.  A test returns a VALUE — the
+// statistic, the degrees of freedom, the p-value, the tail and the
+// reference distribution — and never prints, so a caller decides both
+// the threshold and the format.  And every draw takes its uniforms as
+// an argument and says how many it consumes, so a result is
+// reproducible from a list a person can look at.
+
+use std.test
+use sttest
+use stdraw
+use stdist
+use ndfloat
+use ndint
+
+// Four measurements around 5.
+fn measurements() -> NdFloat
+    NdFloat { data: [5.1, 4.9, 5.3, 5.0], shape: NdShape { dims: [4], strides: [1] }, offset: 0 }
+
+// Four rather larger ones, for the two-sample cases.
+fn larger() -> NdFloat
+    NdFloat { data: [6.1, 5.9, 6.3, 6.0], shape: NdShape { dims: [4], strides: [1] }, offset: 0 }
+
+fn constant() -> NdFloat
+    NdFloat { data: [5.0, 5.0, 5.0], shape: NdShape { dims: [3], strides: [1] }, offset: 0 }
+
+// A 2-by-2 contingency table.
+fn table22() -> NdFloat
+    NdFloat { data: [10.0, 20.0, 30.0, 40.0],
+        shape: NdShape { dims: [2, 2], strides: [2, 1] },
+        offset: 0 }
+
+@test
+fn test_t_one_sample_compares_against_students_t() [io]
+    test.case("the result carries the statistic, the df and the p-value")
+    match sttest.t_one_sample(measurements(), 5.0, StTwoSided)
+        Ok(r)  =>
+            test.assert(r.df == 3.0)
+            test.assert(r.p_value >= 0.0)
+            test.assert(r.p_value <= 1.0)
+            test.assert(r.tail == StTwoSided)
+        Err(e) => test.fail("t_one_sample failed: ${e.message()}")
+
+    test.case("and the reference distribution it was compared against")
+    match sttest.t_one_sample(measurements(), 5.0, StTwoSided)
+        Ok(r)  => test.assert(stdist.name(r.reference) == "t")
+        Err(e) => test.fail("t_one_sample failed: ${e.message()}")
+
+    test.case("a sample whose mean is far from mu0 gives a small p-value")
+    match sttest.t_one_sample(measurements(), 100.0, StTwoSided)
+        Ok(r)  => test.assert(r.p_value < 0.01)
+        Err(e) => test.fail("t_one_sample failed: ${e.message()}")
+
+    test.case("fewer than two values has no sample standard deviation")
+    match ndfloat.of_list([5.0], [1])
+        Ok(one) =>
+            match sttest.t_one_sample(one, 5.0, StTwoSided)
+                Ok(_)  => test.fail("one value produced a t statistic")
+                Err(_) => test.assert(true)
+        Err(e)  => test.fail("of_list failed: ${e.message()}")
+
+    test.case("a constant sample has a zero denominator")
+    match sttest.t_one_sample(constant(), 4.0, StTwoSided)
+        Ok(_)  => test.fail("a constant sample produced a t statistic")
+        Err(e) =>
+            match e
+                StNoVariance(_) => test.assert(true)
+                _               => test.fail("a constant t reported something else")
+
+@test
+fn test_t_two_sample_is_two_tests_and_the_caller_picks() [io]
+    test.case("Student's pools and uses n1 + n2 - 2 degrees of freedom")
+    match sttest.t_two_sample(measurements(), larger(), true, StTwoSided)
+        Ok(r)  => test.assert(r.df == 6.0)
+        Err(e) => test.fail("t_two_sample failed: ${e.message()}")
+
+    test.case("Welch's does not pool, and its df need not be whole")
+    match sttest.t_two_sample(measurements(), larger(), false, StTwoSided)
+        Ok(r)  => test.assert(r.df > 0.0)
+        Err(e) => test.fail("t_two_sample failed: ${e.message()}")
+
+    test.case("the two samples need not be the same length")
+    match ndfloat.of_list([6.0, 6.5], [2])
+        Ok(shorter) =>
+            match sttest.t_two_sample(measurements(), shorter, false, StTwoSided)
+                Ok(r)  => test.assert(r.p_value >= 0.0)
+                Err(e) => test.fail("an unequal-length test failed: ${e.message()}")
+        Err(e)      => test.fail("of_list failed: ${e.message()}")
+
+    test.case("two clearly different samples give a small p-value")
+    match sttest.t_two_sample(measurements(), larger(), false, StTwoSided)
+        Ok(r)  => test.assert(r.p_value < 0.01)
+        Err(e) => test.fail("t_two_sample failed: ${e.message()}")
+
+@test
+fn test_t_paired_is_the_one_sample_test_on_the_differences() [io]
+    test.case("the df is one fewer than the number of pairs")
+    match sttest.t_paired(measurements(), larger(), StTwoSided)
+        Ok(r)  => test.assert(r.df == 3.0)
+        Err(e) => test.fail("t_paired failed: ${e.message()}")
+
+    test.case("samples that do not pair up are refused")
+    match ndfloat.of_list([6.0, 6.5], [2])
+        Ok(shorter) =>
+            match sttest.t_paired(measurements(), shorter, StTwoSided)
+                Ok(_)  => test.fail("a 4 and a 2 were paired")
+                Err(e) =>
+                    match e
+                        StLengthMismatch(left, right) =>
+                            test.assert(left == 4)
+                            test.assert(right == 2)
+                        _                             => test.fail("a pairing mismatch reported something else")
+        Err(e)      => test.fail("of_list failed: ${e.message()}")
+
+    test.case("identical samples have a zero difference and no variance in it")
+    match sttest.t_paired(measurements(), measurements(), StTwoSided)
+        Ok(_)  => test.fail("two identical samples produced a paired t statistic")
+        Err(_) => test.assert(true)
+
+@test
+fn test_chi_squared_fit_is_upper_tailed_and_takes_no_tail_argument() [io]
+    test.case("observed equal to expected is a statistic of zero")
+    match sttest.chi_squared_fit(measurements(), measurements(), 0)
+        Ok(r)  =>
+            test.assert(r.statistic == 0.0)
+            test.assert(r.tail == StUpper)
+        Err(e) => test.fail("chi_squared_fit failed: ${e.message()}")
+
+    test.case("the df is one fewer than the categories, less the ddof")
+    match sttest.chi_squared_fit(measurements(), measurements(), 0)
+        Ok(r)  => test.assert(r.df == 3.0)
+        Err(e) => test.fail("chi_squared_fit failed: ${e.message()}")
+    match sttest.chi_squared_fit(measurements(), measurements(), 1)
+        Ok(r)  => test.assert(r.df == 2.0)
+        Err(e) => test.fail("chi_squared_fit failed: ${e.message()}")
+
+    test.case("the reference is a chi-squared")
+    match sttest.chi_squared_fit(measurements(), measurements(), 0)
+        Ok(r)  => test.assert(stdist.name(r.reference) == "chi-squared")
+        Err(e) => test.fail("chi_squared_fit failed: ${e.message()}")
+
+    test.case("an expected count of zero cannot be divided by")
+    match ndfloat.of_list([0.0, 1.0, 1.0, 1.0], [4])
+        Ok(zeroed) =>
+            match sttest.chi_squared_fit(measurements(), zeroed, 0)
+                Ok(_)  => test.fail("an expected count of zero was divided by")
+                Err(_) => test.assert(true)
+        Err(e)     => test.fail("of_list failed: ${e.message()}")
+
+    test.case("counts that do not line up are refused")
+    match ndfloat.of_list([1.0, 1.0], [2])
+        Ok(shorter) =>
+            match sttest.chi_squared_fit(measurements(), shorter, 0)
+                Ok(_)  => test.fail("a 4 and a 2 were compared category by category")
+                Err(_) => test.assert(true)
+        Err(e)      => test.fail("of_list failed: ${e.message()}")
+
+@test
+fn test_chi_squared_independence_wants_the_table_and_nothing_else() [io]
+    test.case("the df is (rows - 1) times (cols - 1)")
+    match sttest.chi_squared_independence(table22())
+        Ok(r)  => test.assert(r.df == 1.0)
+        Err(e) => test.fail("chi_squared_independence failed: ${e.message()}")
+
+    test.case("a rank-1 array is not a contingency table")
+    match sttest.chi_squared_independence(measurements())
+        Ok(_)  => test.fail("a sample was read as a contingency table")
+        Err(e) =>
+            match e
+                StNotVector(_, rank) => test.assert(rank == 1)
+                _                    => test.fail("a rank mistake reported something else")
+
+    test.case("a zero row total would make an expected count zero")
+    match ndfloat.of_list([0.0, 0.0, 30.0, 40.0], [2, 2])
+        Ok(t)  =>
+            match sttest.chi_squared_independence(t)
+                Ok(_)  => test.fail("a table with an empty row was tested")
+                Err(_) => test.assert(true)
+        Err(e) => test.fail("of_list failed: ${e.message()}")
+
+@test
+fn test_the_ks_tests_are_distribution_free_and_upper_tailed() [io]
+    test.case("a uniform sample against the uniform")
+    match ndfloat.of_list([0.1, 0.5, 0.9], [3])
+        Ok(s)  =>
+            match sttest.ks_one_sample(s, StUniform(0.0, 1.0))
+                Ok(r)  =>
+                    test.assert(r.statistic >= 0.0)
+                    test.assert(r.tail == StUpper)
+                Err(e) => test.fail("ks_one_sample failed: ${e.message()}")
+        Err(e) => test.fail("of_list failed: ${e.message()}")
+
+    test.case("the df field carries the SAMPLE SIZE, this test having none")
+    match ndfloat.of_list([0.1, 0.5, 0.9], [3])
+        Ok(s)  =>
+            match sttest.ks_one_sample(s, StUniform(0.0, 1.0))
+                Ok(r)  => test.assert(r.df == 3.0)
+                Err(e) => test.fail("ks_one_sample failed: ${e.message()}")
+        Err(e) => test.fail("of_list failed: ${e.message()}")
+
+    test.case("a discrete reference is refused rather than quietly wrong")
+    match ndfloat.of_list([1.0, 2.0, 3.0], [3])
+        Ok(s)  =>
+            match sttest.ks_one_sample(s, StBinomial(10, 0.5))
+                Ok(_)  => test.fail("a KS test ran against a binomial")
+                Err(e) =>
+                    match e
+                        StWrongSupport(_) => test.assert(true)
+                        _                 => test.fail("a discrete reference reported something else")
+        Err(e) => test.fail("of_list failed: ${e.message()}")
+
+    test.case("two samples need no named distribution at all")
+    match sttest.ks_two_sample(measurements(), larger())
+        Ok(r)  => test.assert(r.statistic >= 0.0)
+        Err(e) => test.fail("ks_two_sample failed: ${e.message()}")
+
+    test.case("a sample against itself has a statistic of zero")
+    match sttest.ks_two_sample(measurements(), measurements())
+        Ok(r)  => test.assert(r.statistic == 0.0)
+        Err(e) => test.fail("ks_two_sample failed: ${e.message()}")
+
+    test.case("the two need not be the same length")
+    match ndfloat.of_list([6.0, 6.5], [2])
+        Ok(shorter) =>
+            match sttest.ks_two_sample(measurements(), shorter)
+                Ok(r)  => test.assert(r.df > 0.0)
+                Err(e) => test.fail("an unequal-length KS test failed: ${e.message()}")
+        Err(e)      => test.fail("of_list failed: ${e.message()}")
+
+@test
+fn test_at_tail_recomputes_without_rerunning_the_test() [io]
+    test.case("the statistic is unchanged and the p-value is not")
+    match sttest.t_one_sample(measurements(), 4.0, StTwoSided)
+        Ok(two) =>
+            match sttest.at_tail(two, StUpper)
+                Ok(up) =>
+                    test.assert(up.statistic == two.statistic)
+                    test.assert(up.tail == StUpper)
+                    test.assert(up.p_value < two.p_value)
+                Err(e) => test.fail("at_tail failed: ${e.message()}")
+        Err(e)  => test.fail("t_one_sample failed: ${e.message()}")
+
+    test.case("a squared distance has no lower tail to ask about")
+    match sttest.chi_squared_fit(measurements(), measurements(), 0)
+        Ok(r)  =>
+            match sttest.at_tail(r, StLower)
+                Ok(_)  => test.fail("a chi-squared result answered a lower tail")
+                Err(_) => test.assert(true)
+        Err(e) => test.fail("chi_squared_fit failed: ${e.message()}")
+
+@test
+fn test_mean_interval_is_the_companion_the_p_value_needs() [io]
+    test.case("two numbers, low then high")
+    match sttest.mean_interval(measurements(), 0.95)
+        Ok(ci) =>
+            test.assert(ndfloat.size(ci) == 2)
+            match ndfloat.at(ci, [0])
+                Ok(lo) =>
+                    match ndfloat.at(ci, [1])
+                        Ok(hi) => test.assert(lo < hi)
+                        Err(e) => test.fail("the high bound was unreadable: ${e.message()}")
+                Err(e) => test.fail("the low bound was unreadable: ${e.message()}")
+        Err(e) => test.fail("mean_interval failed: ${e.message()}")
+
+    test.case("a wider level gives a wider interval")
+    match sttest.mean_interval(measurements(), 0.99)
+        Ok(wide) =>
+            match sttest.mean_interval(measurements(), 0.80)
+                Ok(narrow) =>
+                    match ndfloat.at(wide, [0])
+                        Ok(wlo) =>
+                            match ndfloat.at(narrow, [0])
+                                Ok(nlo) => test.assert(wlo < nlo)
+                                Err(e)  => test.fail("unreadable: ${e.message()}")
+                        Err(e)  => test.fail("unreadable: ${e.message()}")
+                Err(e)     => test.fail("mean_interval failed: ${e.message()}")
+        Err(e)   => test.fail("mean_interval failed: ${e.message()}")
+
+    test.case("a level outside zero to one names no interval")
+    match sttest.mean_interval(measurements(), 1.5)
+        Ok(_)  => test.fail("a 150% interval was computed")
+        Err(_) => test.assert(true)
+
+@test
+fn test_from_uniforms_consumes_one_uniform_per_value() [io]
+    test.case("three uniforms make three values")
+    match stdraw.from_uniforms(StNormal(0.0, 1.0), [0.1, 0.5, 0.9])
+        Ok(s)  =>
+            test.assert(ndfloat.size(s) == 3)
+            test.assert(ndfloat.rank(s) == 1)
+        Err(e) => test.fail("from_uniforms failed: ${e.message()}")
+
+    test.case("the same uniforms give the same sample — that is the point")
+    match stdraw.from_uniforms(StNormal(0.0, 1.0), [0.1, 0.5, 0.9])
+        Ok(a)  =>
+            match stdraw.from_uniforms(StNormal(0.0, 1.0), [0.1, 0.5, 0.9])
+                Ok(b)  => test.assert(ndfloat.to_list(a) == ndfloat.to_list(b))
+                Err(e) => test.fail("from_uniforms failed: ${e.message()}")
+        Err(e) => test.fail("from_uniforms failed: ${e.message()}")
+
+    test.case("the middle uniform lands on the median")
+    match stdraw.from_uniforms(StNormal(0.0, 1.0), [0.5])
+        Ok(s)  =>
+            match ndfloat.at(s, [0])
+                Ok(v)  => test.assert(v == 0.0)
+                Err(e) => test.fail("the value was unreadable: ${e.message()}")
+        Err(e) => test.fail("from_uniforms failed: ${e.message()}")
+
+    test.case("a number that is not a uniform is refused")
+    match stdraw.from_uniforms(StNormal(0.0, 1.0), [1.5])
+        Ok(_)  => test.fail("a uniform of 1.5 was transformed")
+        Err(_) => test.assert(true)
+
+    test.case("a discrete distribution samples too, through its step quantile")
+    match stdraw.from_uniforms(StBinomial(10, 0.5), [0.5])
+        Ok(s)  => test.assert(ndfloat.size(s) == 1)
+        Err(e) => test.fail("from_uniforms failed: ${e.message()}")
+
+@test
+fn test_uniforms_needed_answers_the_question_in_code() [io]
+    test.case("one per value, for every distribution here")
+    test.assert(stdraw.uniforms_needed(StNormal(0.0, 1.0), 100) == 100)
+    test.assert(stdraw.uniforms_needed(StPoisson(2.0), 7) == 7)
+
+    test.case("none for none")
+    test.assert(stdraw.uniforms_needed(StNormal(0.0, 1.0), 0) == 0)
+
+@test
+fn test_the_position_draws_say_how_many_uniforms_they_take() [io]
+    test.case("a shuffle of n takes n - 1 uniforms")
+    match stdraw.shuffle_positions(3, [0.5, 0.5])
+        Ok(p)  =>
+            test.assert(ndint.size(p) == 3)
+            test.assert(ndint.sum(p) == 3)
+        Err(e) => test.fail("shuffle_positions failed: ${e.message()}")
+
+    test.case("too few uniforms names both numbers")
+    match stdraw.shuffle_positions(5, [0.5])
+        Ok(_)  => test.fail("a shuffle of 5 ran on one uniform")
+        Err(e) =>
+            match e
+                StSampleTooSmall(_, want, got) =>
+                    test.assert(want == 4)
+                    test.assert(got == 1)
+                _                              => test.fail("a short uniform list reported something else")
+
+    test.case("a shuffle of one needs none")
+    match stdraw.shuffle_positions(1, [])
+        Ok(p)  => test.assert(ndint.to_list(p) == [0])
+        Err(e) => test.fail("shuffle_positions failed: ${e.message()}")
+
+    test.case("a bootstrap takes one uniform per draw, and may repeat")
+    match stdraw.bootstrap_positions(3, 3, [0.1, 0.1, 0.9])
+        Ok(p)  => test.assert(ndint.size(p) == 3)
+        Err(e) => test.fail("bootstrap_positions failed: ${e.message()}")
+
+    test.case("a subsample takes one per value and cannot exceed the source")
+    match stdraw.sample_positions(5, 2, [0.1, 0.9])
+        Ok(p)  => test.assert(ndint.size(p) == 2)
+        Err(e) => test.fail("sample_positions failed: ${e.message()}")
+    match stdraw.sample_positions(2, 5, [0.1, 0.2, 0.3, 0.4, 0.5])
+        Ok(_)  => test.fail("five distinct positions came out of two")
+        Err(_) => test.assert(true)

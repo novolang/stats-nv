@@ -1,0 +1,338 @@
+// stsummary.nv — what a sample looks like, in numbers.
+//
+// A SAMPLE IS A RANK-1 `NdFloat`.  Not a `[Float]`: the caller already
+// holds an array — dataframe-nv's `to_floats` produces one,
+// ndarray-nv's `linspace` and `map` build one — and taking a bare list
+// would mean converting at every call site.  More usefully, a rank
+// check makes "this is a sample, not a matrix" a `StNotVector` rather
+// than a whole-table statistic nobody notices.  A caller with a matrix
+// slices a column out with `ndfloat.index_axis` and means it.
+//
+// `ddof` IS AN ARGUMENT AND NOT A CONVENTION.  Variance, standard
+// deviation, covariance and correlation all divide by `n - ddof`, and
+// this package makes the caller say which:
+//
+//   ddof 0   the POPULATION statistic.  These values are everything
+//            there is, and the answer describes them.
+//   ddof 1   the SAMPLE statistic — Bessel's correction.  These values
+//            are a draw from something larger, and the answer
+//            estimates that.
+//
+// numpy defaults to 0 and pandas to 1, which is the single most common
+// disagreement between two notebooks that compute "the standard
+// deviation" of the same column.  A statistics package that picked one
+// would just be a third opinion, so this one has no default and the
+// call site says what it means.  (dataframe-nv's `describe` picks 1,
+// and says so, because a summary table has no room to ask.)
+//
+// NaN IS NOT SKIPPED.  A NaN in a sample propagates into every
+// statistic here, and that is deliberate: a missing value should have
+// been a null in a dataframe-nv column and been dealt with there,
+// where `to_floats` refuses it.  A package that quietly dropped NaNs
+// would let a mean over 900 of 1000 values be reported as the mean.
+//
+// THE QUANTILE RULE IS numpy's LINEAR ONE, written down in `quantile`,
+// and it is the same rule dataframe-nv's summary uses — one definition,
+// two doors.
+
+// Everything `describe` reports about one sample, with the numbers that
+// may not exist typed as not existing.
+//
+// ```novo
+// use stsummary
+//
+// fn main() [io]
+//     match ndfloat.of_list([1.0, 2.0, 3.0, 4.0], [4])
+//         Ok(a)  =>
+//             match stsummary.describe(a, 1)
+//                 Ok(s)  => println("${s.n} value(s), mean ${s.mean}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub struct StSummary
+    // How many values.  Always at least 1, because a summary of an
+    // empty sample is `StEmptySample` rather than a struct of
+    // nothings.
+    n: Int
+    // The arithmetic mean.
+    mean: Float
+    // The standard deviation at the `ddof` the caller asked for.
+    // `None` when `n <= ddof`, where the divisor is zero or negative
+    // and there is nothing to divide by.
+    sd: ?Float
+    // The smallest value.
+    min: Float
+    // The 25th percentile, by `quantile`'s linear rule.
+    q25: Float
+    // The 50th — the median.
+    median: Float
+    // The 75th.
+    q75: Float
+    // The largest value.
+    max: Float
+    // The Fisher-Pearson sample skewness.  `None` for a sample of
+    // fewer than three values, and for a constant one, where the
+    // denominator is zero.
+    skew: ?Float
+
+// The arithmetic mean.
+//
+// `StEmptySample` for a sample of nothing: the mean of no values has no
+// answer, and 0.0 would be a wrong one rather than a missing one.
+// `StNotVector` for an array of any rank but 1.
+//
+// ```novo
+// use stsummary
+//
+// fn main() [io]
+//     match ndfloat.of_list([1.0, 2.0, 3.0], [3])
+//         Ok(a)  =>
+//             match stsummary.mean(a)
+//                 Ok(m)  => println("${m}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn mean(sample: NdFloat) -> Result<Float, StFault>
+    todo("stats-nv.stsummary.mean")
+
+// The middle value, or the mean of the two middle values.
+//
+// `quantile(sample, 0.5)`, by definition rather than by coincidence —
+// so the two agree at every sample size, including the even ones where
+// a "middle value" has to be invented.
+//
+// ```novo
+// use stsummary
+//
+// fn main() [io]
+//     match ndfloat.of_list([1.0, 2.0, 3.0, 4.0], [4])
+//         Ok(a)  =>
+//             match stsummary.median(a)
+//                 Ok(m)  => println("${m}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn median(sample: NdFloat) -> Result<Float, StFault>
+    todo("stats-nv.stsummary.median")
+
+// The value below which a `q` fraction of the sample falls, by LINEAR
+// interpolation.
+//
+// THE RULE, and every other quantile on this tier is defined as this
+// one.  Sort the values.  The answer is the value at rank `q * (n - 1)`
+// in that sorted list; when that rank falls between two positions, the
+// answer is the two neighbours weighted by how far between them it
+// fell.  So the 0.5 quantile of `[1, 2, 3, 4]` is 2.5, and the 0.0 and
+// 1.0 quantiles are the smallest and largest values exactly.
+//
+// This is numpy's `linear` method, which is its default and therefore
+// what a reader comparing against a Python notebook will expect.  The
+// other eight methods numpy offers are not here: they differ only in
+// how they interpolate, a notebook corpus does not ask for them, and a
+// second rule would only make the two doors on this tier disagree.
+//
+// `StBadQuantile` for a `q` outside `[0, 1]`, `StEmptySample` for
+// nothing to sort.
+//
+// ```novo
+// use stsummary
+//
+// fn main() [io]
+//     match ndfloat.of_list([1.0, 2.0, 3.0, 4.0], [4])
+//         Ok(a)  =>
+//             match stsummary.quantile(a, 0.5)
+//                 Ok(v)  => println("${v}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn quantile(sample: NdFloat, q: Float) -> Result<Float, StFault>
+    todo("stats-nv.stsummary.quantile")
+
+// The mean squared deviation from the mean, divided by `n - ddof`.
+//
+// `ddof` 0 is the population variance and 1 the sample variance; the
+// module comment argues why there is no default.
+// `StSampleTooSmall` when `n <= ddof`.
+//
+// ```novo
+// use stsummary
+//
+// fn main() [io]
+//     match ndfloat.of_list([1.0, 2.0, 3.0], [3])
+//         Ok(a)  =>
+//             match stsummary.variance(a, 1)
+//                 Ok(v)  => println("${v}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn variance(sample: NdFloat, ddof: Int) -> Result<Float, StFault>
+    todo("stats-nv.stsummary.variance")
+
+// The square root of the variance at the same `ddof`.
+//
+// ```novo
+// use stsummary
+//
+// fn main() [io]
+//     match ndfloat.of_list([1.0, 2.0, 3.0], [3])
+//         Ok(a)  =>
+//             match stsummary.sd(a, 1)
+//                 Ok(v)  => println("${v}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn sd(sample: NdFloat, ddof: Int) -> Result<Float, StFault>
+    todo("stats-nv.stsummary.sd")
+
+// How lopsided the sample is: the Fisher-Pearson sample skewness.
+//
+// The third standardised moment, `m3 / m2^1.5`, with the moments taken
+// about the mean and divided by `n` — the biased form, which is
+// scipy's `skew(bias=True)` default and pandas's `skew()` after its
+// correction is undone.  Positive means a long right tail.
+//
+// `StSampleTooSmall` below three values and `StNoVariance` for a
+// constant sample, where the denominator is zero.
+//
+// ```novo
+// use stsummary
+//
+// fn main() [io]
+//     match ndfloat.of_list([1.0, 2.0, 6.0], [3])
+//         Ok(a)  =>
+//             match stsummary.skew(a)
+//                 Ok(v)  => println("${v}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn skew(sample: NdFloat) -> Result<Float, StFault>
+    todo("stats-nv.stsummary.skew")
+
+// How two samples vary together, divided by `n - ddof`.
+//
+// `StLengthMismatch` when the two are not the same length — a
+// covariance is over PAIRS, so there is no sensible answer for
+// samples that do not pair up.
+//
+// ```novo
+// use stsummary
+//
+// fn main() [io]
+//     match ndfloat.of_list([1.0, 2.0, 3.0], [3])
+//         Ok(a)  =>
+//             match stsummary.covariance(a, a, 1)
+//                 Ok(v)  => println("${v}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn covariance(left: NdFloat, right: NdFloat, ddof: Int) -> Result<Float, StFault>
+    todo("stats-nv.stsummary.covariance")
+
+// Pearson's correlation coefficient: the covariance over the product of
+// the two standard deviations.
+//
+// Between -1 and 1, and it does not take a `ddof` — the correction
+// cancels between the numerator and the denominator, so unlike every
+// other function here the answer is the same either way and asking
+// would be theatre.
+//
+// `StNoVariance` naming the side that is constant.  scipy answers NaN
+// there; this package refuses, and the module comment in `stfault`
+// argues why.
+//
+// ```novo
+// use stsummary
+//
+// fn main() [io]
+//     match ndfloat.of_list([1.0, 2.0, 3.0], [3])
+//         Ok(a)  =>
+//             match stsummary.correlation(a, a)
+//                 Ok(r)  => println("${r}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn correlation(left: NdFloat, right: NdFloat) -> Result<Float, StFault>
+    todo("stats-nv.stsummary.correlation")
+
+// Every summary statistic at once, at the `ddof` the caller names.
+//
+// One pass's worth of answers rather than eight calls that each sort or
+// walk the sample again.  `StEmptySample` for nothing to describe.
+//
+// ```novo
+// use stsummary
+//
+// fn main() [io]
+//     match ndfloat.of_list([1.0, 2.0, 3.0, 4.0], [4])
+//         Ok(a)  =>
+//             match stsummary.describe(a, 1)
+//                 Ok(s)  => println("${s.median}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn describe(sample: NdFloat, ddof: Int) -> Result<StSummary, StFault>
+    todo("stats-nv.stsummary.describe")
+
+// The sample rescaled to mean 0 and standard deviation 1, at the given
+// `ddof`.
+//
+// The z-scores, which is what a notebook computes before comparing two
+// columns measured in different units.  `StNoVariance` for a constant
+// sample, where every value would be 0/0.
+//
+// ```novo
+// use stsummary
+//
+// fn main() [io]
+//     match ndfloat.of_list([1.0, 2.0, 3.0], [3])
+//         Ok(a)  =>
+//             match stsummary.standardise(a, 1)
+//                 Ok(z)  => println("${ndfloat.sum(z)}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn standardise(sample: NdFloat, ddof: Int) -> Result<NdFloat, StFault>
+    todo("stats-nv.stsummary.standardise")
+
+// The sample sorted ascending, as a new array.
+//
+// Every quantile here needs the sorted values, and a caller computing
+// several of them should sort once and pass the result back in —
+// which every function in this module accepts, because a sorted sample
+// is still a sample and none of them assumes an order it did not
+// establish.  It is also the sort ndarray-nv deliberately does not
+// have.
+//
+// ```novo
+// use stsummary
+//
+// fn main() [io]
+//     match ndfloat.of_list([3.0, 1.0, 2.0], [3])
+//         Ok(a)  =>
+//             match stsummary.sorted(a)
+//                 Ok(s)  => println("${ndfloat.to_list(s)}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn sorted(sample: NdFloat) -> Result<NdFloat, StFault>
+    todo("stats-nv.stsummary.sorted")
+
+// The positions that would sort the sample ascending.
+//
+// The order without the values, so a caller can apply one sample's
+// order to another array — the labels beside the measurements —
+// through `ndint.take`.  Ties keep their original order.
+//
+// ```novo
+// use stsummary
+//
+// fn main() [io]
+//     match ndfloat.of_list([3.0, 1.0, 2.0], [3])
+//         Ok(a)  =>
+//             match stsummary.sort_positions(a)
+//                 Ok(p)  => println("${ndint.to_list(p)}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn sort_positions(sample: NdFloat) -> Result<NdInt, StFault>
+    todo("stats-nv.stsummary.sort_positions")

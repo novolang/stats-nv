@@ -1,0 +1,264 @@
+// stdist_tests.nv — the API suite for the six distributions.
+//
+// RED ON PURPOSE: every body is a `todo()`, so each assertion reaches
+// `not implemented: stats-nv.stdist.<fn>`.
+//
+// The shape being pinned down is that a distribution IS its parameters
+// — `StNormal(0.0, 1.0)` is the standard normal with nothing else to
+// construct — that `cdf` and `quantile` are inverse, and that asking a
+// discrete distribution for a density is an error rather than a
+// number.
+
+use std.test
+use stdist
+use ndfloat
+
+fn standard_normal() -> StDist
+    StNormal(0.0, 1.0)
+
+fn fair_coins() -> StDist
+    StBinomial(10, 0.5)
+
+@test
+fn test_support_separates_the_continuous_from_the_countable() [io]
+    test.case("the three continuous ones")
+    test.assert(stdist.support(standard_normal()) == StContinuous)
+    test.assert(stdist.support(StUniform(0.0, 1.0)) == StContinuous)
+    test.assert(stdist.support(StStudentT(9.0)) == StContinuous)
+    test.assert(stdist.support(StChiSquared(3.0)) == StContinuous)
+
+    test.case("the two discrete ones")
+    test.assert(stdist.support(fair_coins()) == StDiscrete)
+    test.assert(stdist.support(StPoisson(2.0)) == StDiscrete)
+
+@test
+fn test_validate_names_the_parameter_that_is_out_of_range() [io]
+    test.case("legal parameters come back")
+    match stdist.validate(standard_normal())
+        Ok(_)  => test.assert(true)
+        Err(e) => test.fail("the standard normal was refused: ${e.message()}")
+
+    test.case("a standard deviation at or below zero is not a normal")
+    match stdist.validate(StNormal(0.0, -1.0))
+        Ok(_)  => test.fail("a negative standard deviation was accepted")
+        Err(e) =>
+            match e
+                StBadParameter(_, value) => test.assert(value == -1.0)
+                _                        => test.fail("a bad sd reported something else")
+
+    test.case("a probability outside zero to one is not a binomial")
+    match stdist.validate(StBinomial(10, 1.5))
+        Ok(_)  => test.fail("a p of 1.5 was accepted")
+        Err(_) => test.assert(true)
+
+    test.case("a uniform whose bounds are equal is a point, not a distribution")
+    match stdist.validate(StUniform(1.0, 1.0))
+        Ok(_)  => test.fail("a degenerate uniform was accepted")
+        Err(_) => test.assert(true)
+
+    test.case("degrees of freedom at or below zero name nothing")
+    match stdist.validate(StStudentT(0.0))
+        Ok(_)  => test.fail("zero degrees of freedom was accepted")
+        Err(_) => test.assert(true)
+
+    test.case("a rate at or below zero is not a Poisson")
+    match stdist.validate(StPoisson(0.0))
+        Ok(_)  => test.fail("a rate of zero was accepted")
+        Err(_) => test.assert(true)
+
+@test
+fn test_name_is_one_lower_case_token() [io]
+    test.case("the six names")
+    test.assert(stdist.name(standard_normal()) == "normal")
+    test.assert(stdist.name(StUniform(0.0, 1.0)) == "uniform")
+    test.assert(stdist.name(fair_coins()) == "binomial")
+    test.assert(stdist.name(StPoisson(2.0)) == "poisson")
+    test.assert(stdist.name(StStudentT(9.0)) == "t")
+    test.assert(stdist.name(StChiSquared(3.0)) == "chi-squared")
+
+@test
+fn test_pdf_is_continuous_only_and_pmf_is_discrete_only() [io]
+    test.case("the standard normal's density at its mean")
+    match stdist.pdf(standard_normal(), 0.0)
+        Ok(v)  => test.assert(v > 0.398)
+        Err(e) => test.fail("pdf failed: ${e.message()}")
+
+    test.case("a density asked of a discrete distribution is refused")
+    match stdist.pdf(fair_coins(), 5.0)
+        Ok(_)  => test.fail("a binomial answered a density")
+        Err(e) =>
+            match e
+                StWrongSupport(_) => test.assert(true)
+                _                 => test.fail("a wrong-support pdf reported something else")
+
+    test.case("ten fair coins land five heads about a quarter of the time")
+    match stdist.pmf(fair_coins(), 5)
+        Ok(v)  => test.assert(v > 0.24)
+        Err(e) => test.fail("pmf failed: ${e.message()}")
+
+    test.case("a mass asked of a continuous distribution is refused")
+    match stdist.pmf(standard_normal(), 0)
+        Ok(_)  => test.fail("a normal answered a mass")
+        Err(_) => test.assert(true)
+
+    test.case("a value outside the support has mass zero, which is a number")
+    match stdist.pmf(fair_coins(), 11)
+        Ok(v)  => test.assert(v == 0.0)
+        Err(e) => test.fail("pmf outside the support failed: ${e.message()}")
+    match stdist.pmf(fair_coins(), -1)
+        Ok(v)  => test.assert(v == 0.0)
+        Err(e) => test.fail("pmf below the support failed: ${e.message()}")
+
+@test
+fn test_cdf_is_defined_for_all_six_and_steps_for_the_discrete_ones() [io]
+    test.case("the standard normal is half below its mean")
+    match stdist.cdf(standard_normal(), 0.0)
+        Ok(p)  => test.assert(p == 0.5)
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+
+    test.case("the uniform's cdf is the position in its range")
+    match stdist.cdf(StUniform(0.0, 4.0), 1.0)
+        Ok(p)  => test.assert(p == 0.25)
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+
+    test.case("a discrete cdf is a step function, so 5.0 and 5.9 agree")
+    match stdist.cdf(fair_coins(), 5.0)
+        Ok(a)  =>
+            match stdist.cdf(fair_coins(), 5.9)
+                Ok(b)  => test.assert(a == b)
+                Err(e) => test.fail("cdf failed: ${e.message()}")
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+
+    test.case("the chi-squared has no mass below zero")
+    match stdist.cdf(StChiSquared(3.0), 0.0)
+        Ok(p)  => test.assert(p == 0.0)
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+
+@test
+fn test_tail_is_its_own_function_because_of_the_far_tail() [io]
+    test.case("the tail and the cdf sum to one")
+    match stdist.cdf(standard_normal(), 1.0)
+        Ok(below) =>
+            match stdist.tail(standard_normal(), 1.0)
+                Ok(above) => test.assert(below + above == 1.0)
+                Err(e)    => test.fail("tail failed: ${e.message()}")
+        Err(e)    => test.fail("cdf failed: ${e.message()}")
+
+    test.case("six standard deviations out, the tail is small but not zero")
+    match stdist.tail(standard_normal(), 6.0)
+        Ok(p)  =>
+            test.assert(p > 0.0)
+            test.assert(p < 0.000000002)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+
+@test
+fn test_quantile_inverts_the_cdf() [io]
+    test.case("the standard normal's median is its mean")
+    match stdist.quantile(standard_normal(), 0.5)
+        Ok(x)  => test.assert(x == 0.0)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+
+    test.case("the 97.5th percentile is the number every table prints")
+    match stdist.quantile(standard_normal(), 0.975)
+        Ok(x)  =>
+            test.assert(x > 1.959)
+            test.assert(x < 1.961)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+
+    test.case("a discrete quantile is the SMALLEST value whose cdf reaches p")
+    match stdist.quantile(fair_coins(), 0.5)
+        Ok(x)  => test.assert(x == 5.0)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+
+    test.case("a probability outside zero to one names nothing")
+    match stdist.quantile(standard_normal(), 1.5)
+        Ok(_)  => test.fail("a quantile at p = 1.5 answered")
+        Err(e) =>
+            match e
+                StBadProbability(p) => test.assert(p == 1.5)
+                _                   => test.fail("a bad probability reported something else")
+
+@test
+fn test_the_theoretical_mean_and_variance() [io]
+    test.case("a binomial's mean is trials times p")
+    match stdist.mean(fair_coins())
+        Ok(m)  => test.assert(m == 5.0)
+        Err(e) => test.fail("mean failed: ${e.message()}")
+
+    test.case("a Poisson's variance is its rate")
+    match stdist.variance(StPoisson(3.0))
+        Ok(v)  => test.assert(v == 3.0)
+        Err(e) => test.fail("variance failed: ${e.message()}")
+
+    test.case("a uniform's mean is the middle of its range")
+    match stdist.mean(StUniform(0.0, 4.0))
+        Ok(m)  => test.assert(m == 2.0)
+        Err(e) => test.fail("mean failed: ${e.message()}")
+
+    test.case("Student's t has no variance at two degrees of freedom or fewer")
+    match stdist.variance(StStudentT(2.0))
+        Ok(_)  => test.fail("t with 2 df reported a variance")
+        Err(_) => test.assert(true)
+
+    test.case("and does have one above that")
+    match stdist.variance(StStudentT(5.0))
+        Ok(v)  => test.assert(v > 1.6)
+        Err(e) => test.fail("variance failed: ${e.message()}")
+
+@test
+fn test_the_vectorised_forms_answer_in_the_arrays_shape() [io]
+    test.case("cdf_of over a linspace")
+    match ndfloat.linspace(-3.0, 3.0, 7)
+        Ok(xs) =>
+            match stdist.cdf_of(standard_normal(), xs)
+                Ok(ps) =>
+                    test.assert(ndfloat.size(ps) == 7)
+                    test.assert(ndfloat.shape(ps).dims == [7])
+                Err(e) => test.fail("cdf_of failed: ${e.message()}")
+        Err(e) => test.fail("linspace failed: ${e.message()}")
+
+    test.case("pdf_of is continuous-only, like pdf")
+    match ndfloat.linspace(-1.0, 1.0, 3)
+        Ok(xs) =>
+            match stdist.pdf_of(fair_coins(), xs)
+                Ok(_)  => test.fail("a binomial answered a vector of densities")
+                Err(_) => test.assert(true)
+        Err(e) => test.fail("linspace failed: ${e.message()}")
+
+    test.case("quantile_of is what a Q-Q plot's x axis is")
+    match ndfloat.linspace(0.1, 0.9, 9)
+        Ok(ps) =>
+            match stdist.quantile_of(standard_normal(), ps)
+                Ok(xs) => test.assert(ndfloat.size(xs) == 9)
+                Err(e) => test.fail("quantile_of failed: ${e.message()}")
+        Err(e) => test.fail("linspace failed: ${e.message()}")
+
+    test.case("a probability outside the range stops the whole vector")
+    match ndfloat.of_list([0.5, 1.5], [2])
+        Ok(ps) =>
+            match stdist.quantile_of(standard_normal(), ps)
+                Ok(_)  => test.fail("a vector containing p = 1.5 answered")
+                Err(_) => test.assert(true)
+        Err(e) => test.fail("of_list failed: ${e.message()}")
+
+@test
+fn test_a_malformed_distribution_is_refused_at_every_door() [io]
+    test.case("pdf")
+    match stdist.pdf(StNormal(0.0, 0.0), 0.0)
+        Ok(_)  => test.fail("a zero-sd normal answered a density")
+        Err(_) => test.assert(true)
+
+    test.case("cdf")
+    match stdist.cdf(StNormal(0.0, 0.0), 0.0)
+        Ok(_)  => test.fail("a zero-sd normal answered a cdf")
+        Err(_) => test.assert(true)
+
+    test.case("quantile")
+    match stdist.quantile(StChiSquared(-1.0), 0.5)
+        Ok(_)  => test.fail("a negative-df chi-squared answered a quantile")
+        Err(_) => test.assert(true)
+
+    test.case("mean")
+    match stdist.mean(StBinomial(-1, 0.5))
+        Ok(_)  => test.fail("a negative-trials binomial answered a mean")
+        Err(_) => test.assert(true)

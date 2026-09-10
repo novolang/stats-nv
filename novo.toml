@@ -1,0 +1,46 @@
+[package]
+name        = "stats-nv"
+version     = "0.0.1"
+description = "Summaries, distributions and hypothesis tests over ndarray-nv arrays: mean, median, quantile, variance, standard deviation, skew, correlation and covariance; the normal, uniform, binomial, Poisson, Student's t and chi-squared distributions with their density, cumulative and inverse cumulative functions; and the t, chi-squared and Kolmogorov-Smirnov tests, each returning the statistic, the degrees of freedom and the p-value as a value.  Nothing here prints, and nothing here draws its own entropy."
+
+license     = "Apache-2.0"
+
+# An INTERFACE release: every `pub fn` body is a `todo()`, so the
+# signatures and the effect rows are published and nothing is
+# implemented.  `novo pkg publish` recognises the shape and requires
+# both the draft stability and the 0.0.x version; the first
+# implementation is the 0.1.0 published over it.
+stability   = "draft"
+
+# `core`, and the one thing that would have cost it — sampling, which
+# needs entropy and therefore `[rand]` — is shaped so that it does not:
+# `stdraw` takes the uniforms it transforms as an argument.  The README
+# says why that shape and not a bound effect parameter.  No
+# `@tier(embedded)` claim; see README, "The layer, and why".
+layer       = "core"
+
+category    = "science"
+
+tags        = ["statistics", "scipy", "distributions", "hypothesis-test", "science"]
+repository  = "https://github.com/novolang/stats-nv"
+maintainers = ["novo-lang"]
+novo        = ">= 0.8.9"
+
+# A library: no `main`, so `novo pkg build` type-checks and
+# effect-checks every module under `src/` and writes no binary.
+
+[docs.pages]
+"README.md" = "Summaries, distributions and the tests a notebook runs"
+
+[dependencies]
+# The array everything here reads.  A sample is an `NdFloat`, not a
+# `[Float]`: the caller already holds one — dataframe-nv's
+# `to_floats` produces it, ndarray-nv's `linspace` and `map` build it —
+# and taking a bare list would mean converting at every call site and
+# losing the shape checks that make "this is a sample, not a matrix" a
+# type error rather than a wrong answer.
+#
+# A sibling in the same interface lane, so it is a path here and the
+# coordinator converts it to `^0.0.1` at publish — a published package
+# depends on published packages.
+ndarray-nv = "^0.0.1"

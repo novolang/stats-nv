@@ -1,0 +1,343 @@
+// stdist.nv — six distributions, and the four questions a notebook
+// asks each of them.
+//
+// THE PARAMETERS ARE THE VALUE.  `StDist` is one enum whose variants
+// CARRY their parameters, so a distribution is a value a caller can
+// hold, pass, store in a list and match on — `StNormal(0.0, 1.0)` IS
+// the standard normal, with nothing else to construct.  The three
+// alternatives and why not:
+//
+//   a struct per distribution and a trait over them
+//               A trait bound in this language carries an EFFECT
+//               argument and never a type argument (SPEC § 3.6), and
+//               `dyn Trait` costs a `core` package its budget.  So a
+//               function generic over "some distribution" cannot be
+//               spelled the way it would be in Rust or Python, and six
+//               structs would mean six copies of every test.
+//   a struct with a tag field and six optional parameters
+//               Every function then has to check that the right
+//               parameters are present for the tag, at run time, and
+//               the type stops helping.
+//   free functions per distribution — `normal_cdf(x, mean, sd)`
+//               Twenty-four functions instead of six variants and four
+//               questions, and no way to hold "the distribution this
+//               test compares against" as one argument, which is
+//               exactly what `sttest.ks_one_sample` needs.
+//
+// FOUR QUESTIONS, AND `pdf` AND `pmf` ARE TWO OF THEM.  A continuous
+// distribution has a density and no mass; a discrete one has a mass and
+// no density.  Rather than one `density` that means different things at
+// different variants, there are two functions and the wrong one is
+// `StWrongSupport`.  `support` is how a caller finds out which they
+// hold without matching all six.
+//
+// `cdf` AND `quantile` ARE DEFINED FOR ALL SIX and are inverse to each
+// other, with the discrete cases inverting the way a step function
+// must: `quantile(d, p)` is the smallest `k` whose cdf reaches `p`.
+//
+// PARAMETERS ARE CHECKED AT EVERY CALL, not at construction.  A variant
+// is data and `StNormal(0.0, -1.0)` is constructible; every function
+// that reads it returns `StBadParameter`.  Checking at construction
+// would mean a fallible constructor per variant — six more functions —
+// and would still not stop a caller building the variant directly,
+// because a `pub enum`'s variants are always constructible.  `validate`
+// is the explicit check for a caller who wants it once rather than per
+// call.
+//
+// WHAT IS NOT HERE: fitting.  `fit(sample) -> StDist` is a maximum
+// likelihood problem with a different answer per distribution and an
+// iterative solver for two of the six; it is not in the measured
+// subset, and a notebook that wants a fitted normal writes
+// `StNormal(mean(s), sd(s, 1))` in one line.
+
+// Which of the six, with its parameters.
+//
+// ```novo
+// use stdist
+//
+// fn main() [io]
+//     match stdist.cdf(StNormal(0.0, 1.0), 0.0)
+//         Ok(p)  => println("${p}")
+//         Err(e) => println(e.message())
+// ```
+pub enum StDist
+    // The normal, by its mean and its STANDARD DEVIATION — not its
+    // variance.  scipy's `norm(loc, scale)` takes the same, and the
+    // number a notebook has in hand after `stsummary.sd` is this one.
+    // `sd` must be above zero.
+    StNormal(mean: Float, sd: Float)
+    // The continuous uniform on `[lo, hi]`, both included.  `lo` must
+    // be below `hi`; equal bounds are a point mass, which is not a
+    // continuous distribution and is `StBadParameter` rather than a
+    // silent degenerate case.
+    StUniform(lo: Float, hi: Float)
+    // The binomial: how many successes in `trials` independent tries,
+    // each succeeding with probability `p`.  `trials` at or above 0,
+    // `p` in `[0, 1]`.  Discrete.
+    StBinomial(trials: Int, p: Float)
+    // The Poisson: how many events in an interval that sees `rate` of
+    // them on average.  `rate` above 0.  Discrete.
+    StPoisson(rate: Float)
+    // Student's t with `df` degrees of freedom — the reference the t
+    // tests compare their statistic against.  `df` above 0, and
+    // fractional degrees of freedom are legal because Welch's test
+    // produces them.
+    StStudentT(df: Float)
+    // The chi-squared with `df` degrees of freedom — the reference the
+    // chi-squared tests compare against.  `df` above 0.
+    StChiSquared(df: Float)
+
+// Whether a distribution's values are continuous or countable.
+//
+// ```novo
+// use stdist
+//
+// fn main() [io]
+//     println("${stdist.support(StPoisson(2.0)) == StDiscrete}")
+// ```
+pub enum StSupport
+    // Real-valued: it has a density (`pdf`) and no mass.
+    StContinuous
+    // Integer-valued: it has a mass (`pmf`) and no density.
+    StDiscrete
+
+// Which kind of distribution this is.
+//
+// The question to ask before `pdf` or `pmf`, so that a caller holding a
+// distribution from somewhere else reaches for the right one instead of
+// matching all six variants.
+//
+// ```novo
+// use stdist
+//
+// fn main() [io]
+//     println("${stdist.support(StNormal(0.0, 1.0)) == StContinuous}")
+// ```
+pub fn support(d: StDist) -> StSupport
+    todo("stats-nv.stdist.support")
+
+// The distribution back if its parameters are legal, and
+// `StBadParameter` naming the offending one if not.
+//
+// The explicit check, for a caller who validates once at the edge
+// rather than paying for it on every call.  Every other function here
+// checks too, so this is a convenience and not a prerequisite.
+//
+// ```novo
+// use stdist
+//
+// fn main() [io]
+//     match stdist.validate(StNormal(0.0, -1.0))
+//         Ok(_)  => println("legal")
+//         Err(e) => println(e.message())
+// ```
+pub fn validate(d: StDist) -> Result<StDist, StFault>
+    todo("stats-nv.stdist.validate")
+
+// A short name for the distribution, without its parameters.
+//
+// `normal`, `uniform`, `binomial`, `poisson`, `t`, `chi-squared` —
+// lower-case and one token, because it goes inside a sentence a caller
+// assembles.  A library does not print; this is what it hands the
+// caller to print WITH.
+//
+// ```novo
+// use stdist
+//
+// fn main() [io]
+//     println(stdist.name(StStudentT(9.0)))
+// ```
+pub fn name(d: StDist) -> Str
+    todo("stats-nv.stdist.name")
+
+// The probability DENSITY at `x`, for a continuous distribution.
+//
+// `StWrongSupport` for a discrete one — `pmf` is the question there.
+// A density is not a probability: it may exceed 1, and the probability
+// of any single point is 0.
+//
+// ```novo
+// use stdist
+//
+// fn main() [io]
+//     match stdist.pdf(StNormal(0.0, 1.0), 0.0)
+//         Ok(v)  => println("${v}")
+//         Err(e) => println(e.message())
+// ```
+pub fn pdf(d: StDist, x: Float) -> Result<Float, StFault>
+    todo("stats-nv.stdist.pdf")
+
+// The probability MASS at `k`, for a discrete distribution.
+//
+// `StWrongSupport` for a continuous one.  A `k` outside the
+// distribution's support — negative, or above a binomial's `trials` —
+// is 0.0 and not an error: "how likely is that?" has the answer "not at
+// all", which is a number.
+//
+// ```novo
+// use stdist
+//
+// fn main() [io]
+//     match stdist.pmf(StBinomial(10, 0.5), 5)
+//         Ok(v)  => println("${v}")
+//         Err(e) => println(e.message())
+// ```
+pub fn pmf(d: StDist, k: Int) -> Result<Float, StFault>
+    todo("stats-nv.stdist.pmf")
+
+// The probability of drawing a value at or below `x`.
+//
+// Defined for all six.  For a discrete distribution it is the step
+// function — the total mass at every integer up to and including
+// `floor(x)` — so `cdf(StBinomial(10, 0.5), 5.0)` and
+// `cdf(StBinomial(10, 0.5), 5.9)` are the same number, which is what a
+// step function means and what scipy answers.
+//
+// ```novo
+// use stdist
+//
+// fn main() [io]
+//     match stdist.cdf(StNormal(0.0, 1.0), 1.96)
+//         Ok(p)  => println("${p}")
+//         Err(e) => println(e.message())
+// ```
+pub fn cdf(d: StDist, x: Float) -> Result<Float, StFault>
+    todo("stats-nv.stdist.cdf")
+
+// The probability of drawing a value ABOVE `x`: `1 - cdf(d, x)`.
+//
+// Its own function rather than the subtraction, because in the far tail
+// the subtraction is where the precision goes: `1 - 0.9999999999999999`
+// is one significant figure, and a p-value in that tail is exactly what
+// a test reports.  scipy calls it `sf`, the survival function, for the
+// same reason.
+//
+// ```novo
+// use stdist
+//
+// fn main() [io]
+//     match stdist.tail(StNormal(0.0, 1.0), 6.0)
+//         Ok(p)  => println("${p}")
+//         Err(e) => println(e.message())
+// ```
+pub fn tail(d: StDist, x: Float) -> Result<Float, StFault>
+    todo("stats-nv.stdist.tail")
+
+// The value below which a `p` fraction of the distribution falls — the
+// inverse of `cdf`.
+//
+// For a continuous distribution this is the ordinary inverse.  For a
+// discrete one the cdf is a step function with no inverse, so the
+// answer is the SMALLEST value whose cdf reaches `p` — which is
+// scipy's `ppf` and the convention every table of critical values
+// uses.
+//
+// `StBadProbability` for a `p` outside `[0, 1]`.  `quantile(d, 0.0)`
+// and `quantile(d, 1.0)` are the distribution's bounds, which may be
+// infinite.
+//
+// ```novo
+// use stdist
+//
+// fn main() [io]
+//     match stdist.quantile(StNormal(0.0, 1.0), 0.975)
+//         Ok(x)  => println("${x}")
+//         Err(e) => println(e.message())
+// ```
+pub fn quantile(d: StDist, p: Float) -> Result<Float, StFault>
+    todo("stats-nv.stdist.quantile")
+
+// The distribution's mean.
+//
+// The theoretical one, of the distribution — as against
+// `stsummary.mean`, which is the observed one, of a sample.  The two
+// names are the same word because they are the same idea, and the
+// module they live in says which.
+//
+// ```novo
+// use stdist
+//
+// fn main() [io]
+//     match stdist.mean(StBinomial(10, 0.5))
+//         Ok(m)  => println("${m}")
+//         Err(e) => println(e.message())
+// ```
+pub fn mean(d: StDist) -> Result<Float, StFault>
+    todo("stats-nv.stdist.mean")
+
+// The distribution's variance.
+//
+// `StBadParameter` where it does not exist: Student's t has no variance
+// at 2 or fewer degrees of freedom, and that is a fact about the
+// distribution rather than about the parameters being malformed — but
+// it is still the parameter that decides it, so it is reported against
+// `df`.
+//
+// ```novo
+// use stdist
+//
+// fn main() [io]
+//     match stdist.variance(StPoisson(3.0))
+//         Ok(v)  => println("${v}")
+//         Err(e) => println(e.message())
+// ```
+pub fn variance(d: StDist) -> Result<Float, StFault>
+    todo("stats-nv.stdist.variance")
+
+// The cdf at every value of an array, as an array of the same shape.
+//
+// The vectorised form, which is what a notebook plotting a curve wants:
+// `ndfloat.linspace` for the x values, this for the y values, one call
+// instead of a loop the caller writes.  A `pdf` and a `quantile` in the
+// same shape are beside it.
+//
+// ```novo
+// use stdist
+//
+// fn main() [io]
+//     match ndfloat.linspace(-3.0, 3.0, 7)
+//         Ok(xs) =>
+//             match stdist.cdf_of(StNormal(0.0, 1.0), xs)
+//                 Ok(ps) => println("${ndfloat.size(ps)}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn cdf_of(d: StDist, xs: NdFloat) -> Result<NdFloat, StFault>
+    todo("stats-nv.stdist.cdf_of")
+
+// The density at every value of an array, as an array of the same
+// shape.  `StWrongSupport` for a discrete distribution.
+//
+// ```novo
+// use stdist
+//
+// fn main() [io]
+//     match ndfloat.linspace(-3.0, 3.0, 7)
+//         Ok(xs) =>
+//             match stdist.pdf_of(StNormal(0.0, 1.0), xs)
+//                 Ok(ds) => println("${ndfloat.size(ds)}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn pdf_of(d: StDist, xs: NdFloat) -> Result<NdFloat, StFault>
+    todo("stats-nv.stdist.pdf_of")
+
+// The quantile at every probability of an array, as an array of the
+// same shape.
+//
+// What a Q-Q plot needs: the theoretical quantiles at the sample's
+// plotting positions, beside the sample's own sorted values.
+//
+// ```novo
+// use stdist
+//
+// fn main() [io]
+//     match ndfloat.linspace(0.1, 0.9, 9)
+//         Ok(ps) =>
+//             match stdist.quantile_of(StNormal(0.0, 1.0), ps)
+//                 Ok(xs) => println("${ndfloat.size(xs)}")
+//                 Err(e) => println(e.message())
+//         Err(e) => println(e.message())
+// ```
+pub fn quantile_of(d: StDist, ps: NdFloat) -> Result<NdFloat, StFault>
+    todo("stats-nv.stdist.quantile_of")

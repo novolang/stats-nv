@@ -1,0 +1,153 @@
+// stdraw.nv — sampling, with the entropy handed in.
+//
+// ══════════════════════════════════════════════════════════════════
+//  WHY EVERY FUNCTION HERE TAKES ITS RANDOMNESS AS AN ARGUMENT.
+// ══════════════════════════════════════════════════════════════════
+//
+//  A `core` package's budget is `[]`, and drawing a random number is
+//  `[rand]`, which is a HOST effect.  So this package cannot draw one,
+//  and the question is only which of three shapes it uses instead.
+//
+//  1. TAKE THE DRAWS AS AN ARGUMENT — an already-drawn `[Float]` of
+//     uniforms on `[0, 1)`.  This is what every function below does.
+//  2. BIND THE EFFECT.  `fn draw<R: Rand[e]>(d: StDist, r: R, n: Int)
+//     -> NdFloat [e]` — a bound trait's effect parameter, charged
+//     whatever the caller's impl costs (`docs/publishing.md`, "How a
+//     `core` package takes a stream from its host").
+//  3. A PUMP IN THE HOST: the host loops, calling a one-value-at-a-time
+//     core function.
+//
+//  THE FIRST ONE IS CHOSEN, and the reason is reproducibility rather
+//  than budget — all three stay inside `[]`.  A statistical result has
+//  to be reproducible or it is not a result, and a list of uniforms IS
+//  the reproducible object: print it, save it beside the answer, hand
+//  it back and get the same bootstrap.  Under shape 2 the reproducible
+//  object is the caller's generator's seed, which this package never
+//  sees and cannot record; under shape 3 it is spread across a loop in
+//  the host.  proptest-core-nv reached the same conclusion from the
+//  other end and made its tape both a source AND a record.
+//
+//  What it costs, stated plainly: the caller has to know HOW MANY
+//  uniforms a call needs before making it.  So every function below
+//  says exactly how many it consumes, in its own doc comment, and
+//  `uniforms_needed` answers the question in code.  A caller who
+//  supplies too few gets `StSampleTooSmall` naming both numbers rather
+//  than a short result.
+//
+//  WHERE THE UNIFORMS COME FROM: the host, and rand-nv is the published
+//  package for it.  Three lines at the top of a notebook cell, in the
+//  `[rand]` part of the program, and everything downstream of them is
+//  `[]` and replayable.
+//
+//  WHY UNIFORMS AND NOT BYTES.  A `[Float]` on `[0, 1)` is what
+//  inverse-transform sampling consumes, it is what a reader can look at
+//  and sanity-check, and it is independent of how the host's generator
+//  is built.  Bytes would push the uniform construction into this
+//  package and make the recorded object depend on a bit layout.
+
+// A sample of this distribution, one value per uniform.
+//
+// Inverse-transform sampling: each uniform `u` becomes
+// `stdist.quantile(d, u)`, so the result is in the same order as the
+// uniforms and one value long per uniform.  That is exact for every
+// continuous distribution here and for the discrete ones through their
+// step-function quantile.
+//
+// It CONSUMES exactly `list.len(uniforms)` of them.  A uniform outside
+// `[0, 1)` is `StBadProbability`, because it is not a uniform.
+//
+// The result is a rank-1 `NdFloat` even for a discrete distribution,
+// where the values are whole numbers: a sample is a sample, and
+// `ndfloat.to_int` is one call away for a caller who wants the counts
+// as integers.
+//
+// ```novo
+// use stdraw
+//
+// fn main() [io]
+//     match stdraw.from_uniforms(StNormal(0.0, 1.0), [0.1, 0.5, 0.9])
+//         Ok(s)  => println("${ndfloat.size(s)}")
+//         Err(e) => println(e.message())
+// ```
+pub fn from_uniforms(d: StDist, uniforms: [Float]) -> Result<NdFloat, StFault>
+    todo("stats-nv.stdraw.from_uniforms")
+
+// How many uniforms a draw of `n` values from this distribution needs.
+//
+// `n`, for every distribution here, because all six sample by inverse
+// transform and that is one uniform per value.  It is a function rather
+// than a documented constant because a distribution added later — a
+// gamma, which rejection-samples — would need more, and a caller who
+// asked this question in code rather than reading it would not have to
+// change.
+//
+// ```novo
+// use stdraw
+//
+// fn main() [io]
+//     println("${stdraw.uniforms_needed(StNormal(0.0, 1.0), 100)}")
+// ```
+pub fn uniforms_needed(d: StDist, n: Int) -> Int
+    todo("stats-nv.stdraw.uniforms_needed")
+
+// A permutation of `0 .. n`, from `n - 1` uniforms.
+//
+// Fisher-Yates, consuming the uniforms in order: the `i`-th of them
+// picks the partner for position `n - 1 - i`.  What a permutation test
+// needs — shuffle the labels, recompute the statistic, repeat — and
+// what `ndint.take` then applies to the data.
+//
+// It CONSUMES exactly `n - 1` uniforms; `StSampleTooSmall` naming both
+// numbers if there are fewer.  `n` of 0 or 1 needs none and answers
+// with the trivial permutation.
+//
+// ```novo
+// use stdraw
+//
+// fn main() [io]
+//     match stdraw.shuffle_positions(3, [0.5, 0.5])
+//         Ok(p)  => println("${ndint.to_list(p)}")
+//         Err(e) => println(e.message())
+// ```
+pub fn shuffle_positions(n: Int, uniforms: [Float]) -> Result<NdInt, StFault>
+    todo("stats-nv.stdraw.shuffle_positions")
+
+// `draws` positions in `0 .. n`, chosen WITH replacement.
+//
+// A bootstrap resample's indices: each uniform picks one position, so
+// a position may appear several times and some not at all — which is
+// the point of a bootstrap.  `ndint.take` applies them to the data,
+// and `dftable.take` applies the same list to a whole frame.
+//
+// It CONSUMES exactly `draws` uniforms.
+//
+// ```novo
+// use stdraw
+//
+// fn main() [io]
+//     match stdraw.bootstrap_positions(3, 3, [0.1, 0.5, 0.9])
+//         Ok(p)  => println("${ndint.to_list(p)}")
+//         Err(e) => println(e.message())
+// ```
+pub fn bootstrap_positions(n: Int, draws: Int, uniforms: [Float]) -> Result<NdInt, StFault>
+    todo("stats-nv.stdraw.bootstrap_positions")
+
+// `take` positions out of `0 .. n`, chosen WITHOUT replacement.
+//
+// A subsample's indices, in the order they were drawn — so the first
+// `take` of a shuffle, done in `take` steps rather than `n - 1`.
+// `StSampleTooSmall` when `take` exceeds `n`, because there are not
+// that many distinct positions to give.
+//
+// It CONSUMES exactly `take` uniforms.
+//
+// ```novo
+// use stdraw
+//
+// fn main() [io]
+//     match stdraw.sample_positions(5, 2, [0.1, 0.9])
+//         Ok(p)  => println("${ndint.to_list(p)}")
+//         Err(e) => println(e.message())
+// ```
+pub fn sample_positions(n: Int, take: Int, uniforms: [Float]) -> Result<NdInt, StFault>
+    todo("stats-nv.stdraw.sample_positions")

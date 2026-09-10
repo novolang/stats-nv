@@ -1,0 +1,285 @@
+// stsummary_tests.nv — the API suite for the sample statistics.
+//
+// RED ON PURPOSE, like every suite in this package: the bodies are
+// `todo()`, so each assertion reaches `not implemented:
+// stats-nv.stsummary.<fn>`.  `novo test tests/stsummary_tests.nv
+// --isolate` gives every `@test` its own process and names the
+// function it stopped at.
+//
+// The two cases worth reading before the rest are `ddof` — 0 is the
+// population statistic and 1 the sample one, and this package has no
+// default — and the constant sample, which is refused rather than
+// answered NaN.
+
+use std.test
+use stsummary
+use ndfloat
+use ndint
+
+// [1, 2, 3, 4]: mean 2.5, population variance 1.25, sample variance
+// 5/3, median 2.5.
+fn quartet() -> NdFloat
+    NdFloat { data: [1.0, 2.0, 3.0, 4.0], shape: NdShape { dims: [4], strides: [1] }, offset: 0 }
+
+fn empty() -> NdFloat
+    NdFloat { data: [], shape: NdShape { dims: [0], strides: [1] }, offset: 0 }
+
+fn constant() -> NdFloat
+    NdFloat { data: [2.0, 2.0, 2.0], shape: NdShape { dims: [3], strides: [1] }, offset: 0 }
+
+fn matrix() -> NdFloat
+    NdFloat { data: [1.0, 2.0, 3.0, 4.0],
+        shape: NdShape { dims: [2, 2], strides: [2, 1] },
+        offset: 0 }
+
+@test
+fn test_mean_refuses_an_empty_sample_and_a_matrix() [io]
+    test.case("the arithmetic mean")
+    match stsummary.mean(quartet())
+        Ok(m)  => test.assert(m == 2.5)
+        Err(e) => test.fail("mean failed: ${e.message()}")
+
+    test.case("the mean of nothing has no value")
+    match stsummary.mean(empty())
+        Ok(_)  => test.fail("the mean of an empty sample answered")
+        Err(e) =>
+            match e
+                StEmptySample(what) => test.assert(what == "mean")
+                _                   => test.fail("an empty mean reported something else")
+
+    test.case("a matrix is not a sample")
+    match stsummary.mean(matrix())
+        Ok(_)  => test.fail("a rank-2 array was summarised as a sample")
+        Err(e) =>
+            match e
+                StNotVector(_, rank) => test.assert(rank == 2)
+                _                    => test.fail("a matrix reported something else")
+
+@test
+fn test_median_is_the_half_quantile_by_definition() [io]
+    test.case("an even sample interpolates between the middle two")
+    match stsummary.median(quartet())
+        Ok(m)  => test.assert(m == 2.5)
+        Err(e) => test.fail("median failed: ${e.message()}")
+
+    test.case("and it agrees with quantile at 0.5, which is what defines it")
+    match stsummary.quantile(quartet(), 0.5)
+        Ok(q)  => test.assert(q == 2.5)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+
+    test.case("an unsorted sample gives the same answer")
+    match ndfloat.of_list([4.0, 1.0, 3.0, 2.0], [4])
+        Ok(shuffled) =>
+            match stsummary.median(shuffled)
+                Ok(m)  => test.assert(m == 2.5)
+                Err(e) => test.fail("median of an unsorted sample failed: ${e.message()}")
+        Err(e)       => test.fail("of_list failed: ${e.message()}")
+
+@test
+fn test_quantile_interpolates_linearly_between_neighbours() [io]
+    test.case("the ends are the extremes exactly")
+    match stsummary.quantile(quartet(), 0.0)
+        Ok(v)  => test.assert(v == 1.0)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+    match stsummary.quantile(quartet(), 1.0)
+        Ok(v)  => test.assert(v == 4.0)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+
+    test.case("the quarter points fall between values, as numpy's linear rule says")
+    match stsummary.quantile(quartet(), 0.25)
+        Ok(v)  => test.assert(v == 1.75)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+    match stsummary.quantile(quartet(), 0.75)
+        Ok(v)  => test.assert(v == 3.25)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+
+    test.case("a level outside zero to one names nothing")
+    match stsummary.quantile(quartet(), 1.5)
+        Ok(_)  => test.fail("a quantile of 1.5 answered")
+        Err(e) =>
+            match e
+                StBadQuantile(q) => test.assert(q == 1.5)
+                _                => test.fail("a bad quantile reported something else")
+
+@test
+fn test_variance_and_sd_take_the_ddof_from_the_caller() [io]
+    test.case("ddof 0 is the population variance")
+    match stsummary.variance(quartet(), 0)
+        Ok(v)  => test.assert(v == 1.25)
+        Err(e) => test.fail("variance failed: ${e.message()}")
+
+    test.case("ddof 1 is the sample variance, and it is larger")
+    match stsummary.variance(quartet(), 1)
+        Ok(v)  => test.assert(v > 1.66)
+        Err(e) => test.fail("variance failed: ${e.message()}")
+
+    test.case("the standard deviation is the square root of the same number")
+    match stsummary.sd(quartet(), 0)
+        Ok(v)  => test.assert(v > 1.11)
+        Err(e) => test.fail("sd failed: ${e.message()}")
+
+    test.case("a sample shorter than the ddof has nothing to divide by")
+    match ndfloat.of_list([1.0], [1])
+        Ok(one) =>
+            match stsummary.variance(one, 1)
+                Ok(_)  => test.fail("one value reported a sample variance")
+                Err(_) => test.assert(true)
+        Err(e)  => test.fail("of_list failed: ${e.message()}")
+
+@test
+fn test_skew_needs_three_values_and_some_spread() [io]
+    test.case("a symmetric sample has no skew")
+    match stsummary.skew(quartet())
+        Ok(v)  => test.assert(v == 0.0)
+        Err(e) => test.fail("skew failed: ${e.message()}")
+
+    test.case("a long right tail is positive")
+    match ndfloat.of_list([1.0, 1.0, 1.0, 9.0], [4])
+        Ok(tailed) =>
+            match stsummary.skew(tailed)
+                Ok(v)  => test.assert(v > 0.0)
+                Err(e) => test.fail("skew failed: ${e.message()}")
+        Err(e)     => test.fail("of_list failed: ${e.message()}")
+
+    test.case("fewer than three values is too few")
+    match ndfloat.of_list([1.0, 2.0], [2])
+        Ok(two) =>
+            match stsummary.skew(two)
+                Ok(_)  => test.fail("two values reported a skew")
+                Err(_) => test.assert(true)
+        Err(e)  => test.fail("of_list failed: ${e.message()}")
+
+    test.case("a constant sample has a zero denominator, and is refused not NaN")
+    match stsummary.skew(constant())
+        Ok(_)  => test.fail("a constant sample reported a skew")
+        Err(e) =>
+            match e
+                StNoVariance(_) => test.assert(true)
+                _               => test.fail("a constant skew reported something else")
+
+@test
+fn test_covariance_and_correlation_pair_the_two_samples() [io]
+    test.case("a sample covaries with itself as its own variance")
+    match stsummary.covariance(quartet(), quartet(), 0)
+        Ok(v)  => test.assert(v == 1.25)
+        Err(e) => test.fail("covariance failed: ${e.message()}")
+
+    test.case("and correlates with itself exactly 1")
+    match stsummary.correlation(quartet(), quartet())
+        Ok(r)  => test.assert(r == 1.0)
+        Err(e) => test.fail("correlation failed: ${e.message()}")
+
+    test.case("a reversed sample correlates exactly -1")
+    match ndfloat.of_list([4.0, 3.0, 2.0, 1.0], [4])
+        Ok(down) =>
+            match stsummary.correlation(quartet(), down)
+                Ok(r)  => test.assert(r == -1.0)
+                Err(e) => test.fail("correlation failed: ${e.message()}")
+        Err(e)   => test.fail("of_list failed: ${e.message()}")
+
+    test.case("samples that do not pair up cannot covary")
+    match ndfloat.of_list([1.0, 2.0], [2])
+        Ok(two) =>
+            match stsummary.covariance(quartet(), two, 0)
+                Ok(_)  => test.fail("a 4 and a 2 covaried")
+                Err(e) =>
+                    match e
+                        StLengthMismatch(left, right) =>
+                            test.assert(left == 4)
+                            test.assert(right == 2)
+                        _                             => test.fail("a length mismatch reported something else")
+        Err(e)  => test.fail("of_list failed: ${e.message()}")
+
+    test.case("a constant side has no correlation, and is refused not NaN")
+    match ndfloat.of_list([2.0, 2.0, 2.0, 2.0], [4])
+        Ok(flat) =>
+            match stsummary.correlation(quartet(), flat)
+                Ok(_)  => test.fail("a constant sample reported a correlation")
+                Err(_) => test.assert(true)
+        Err(e)   => test.fail("of_list failed: ${e.message()}")
+
+@test
+fn test_describe_answers_every_statistic_at_once() [io]
+    test.case("the fields that always exist")
+    match stsummary.describe(quartet(), 1)
+        Ok(s)  =>
+            test.assert(s.n == 4)
+            test.assert(s.mean == 2.5)
+            test.assert(s.min == 1.0)
+            test.assert(s.max == 4.0)
+            test.assert(s.median == 2.5)
+            test.assert(s.q25 == 1.75)
+            test.assert(s.q75 == 3.25)
+        Err(e) => test.fail("describe failed: ${e.message()}")
+
+    test.case("the sd exists when n is above the ddof")
+    match stsummary.describe(quartet(), 1)
+        Ok(s)  =>
+            match s.sd
+                Some(v) => test.assert(v > 1.29)
+                None    => test.fail("four values reported no sample sd")
+        Err(e) => test.fail("describe failed: ${e.message()}")
+
+    test.case("and does not when it is not")
+    match ndfloat.of_list([1.0], [1])
+        Ok(one) =>
+            match stsummary.describe(one, 1)
+                Ok(s)  =>
+                    match s.sd
+                        Some(_) => test.fail("one value reported a sample sd")
+                        None    => test.assert(true)
+                Err(e) => test.fail("describe failed: ${e.message()}")
+        Err(e)  => test.fail("of_list failed: ${e.message()}")
+
+    test.case("describing nothing has no answer")
+    match stsummary.describe(empty(), 1)
+        Ok(_)  => test.fail("an empty sample was described")
+        Err(_) => test.assert(true)
+
+@test
+fn test_standardise_recentres_and_rescales() [io]
+    test.case("the z-scores sum to zero because the mean was subtracted")
+    match stsummary.standardise(quartet(), 1)
+        Ok(z)  => test.assert(ndfloat.sum(z) == 0.0)
+        Err(e) => test.fail("standardise failed: ${e.message()}")
+
+    test.case("the shape survives")
+    match stsummary.standardise(quartet(), 1)
+        Ok(z)  => test.assert(ndfloat.size(z) == 4)
+        Err(e) => test.fail("standardise failed: ${e.message()}")
+
+    test.case("a constant sample cannot be rescaled")
+    match stsummary.standardise(constant(), 1)
+        Ok(_)  => test.fail("a constant sample was standardised")
+        Err(_) => test.assert(true)
+
+@test
+fn test_sorted_and_sort_positions_are_the_sort_ndarray_nv_does_not_have() [io]
+    test.case("sorted puts the values in order")
+    match ndfloat.of_list([3.0, 1.0, 2.0], [3])
+        Ok(a)  =>
+            match stsummary.sorted(a)
+                Ok(s)  => test.assert(ndfloat.to_list(s) == [1.0, 2.0, 3.0])
+                Err(e) => test.fail("sorted failed: ${e.message()}")
+        Err(e) => test.fail("of_list failed: ${e.message()}")
+
+    test.case("sort_positions answers with the order and moves nothing")
+    match ndfloat.of_list([3.0, 1.0, 2.0], [3])
+        Ok(a)  =>
+            match stsummary.sort_positions(a)
+                Ok(p)  => test.assert(ndint.to_list(p) == [1, 2, 0])
+                Err(e) => test.fail("sort_positions failed: ${e.message()}")
+        Err(e) => test.fail("of_list failed: ${e.message()}")
+
+    test.case("ties keep their original order")
+    match ndfloat.of_list([2.0, 1.0, 2.0], [3])
+        Ok(a)  =>
+            match stsummary.sort_positions(a)
+                Ok(p)  => test.assert(ndint.to_list(p) == [1, 0, 2])
+                Err(e) => test.fail("sort_positions failed: ${e.message()}")
+        Err(e) => test.fail("of_list failed: ${e.message()}")
+
+    test.case("sorting nothing is nothing, not an error")
+    match stsummary.sorted(empty())
+        Ok(s)  => test.assert(ndfloat.size(s) == 0)
+        Err(e) => test.fail("sorting an empty sample failed: ${e.message()}")

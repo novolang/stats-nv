@@ -1,6 +1,6 @@
 [package]
 name        = "stats-nv"
-version     = "0.0.1"
+version     = "0.0.2"
 description = "Summaries, distributions and hypothesis tests over ndarray-nv arrays: mean, median, quantile, variance, standard deviation, skew, correlation and covariance; the normal, uniform, binomial, Poisson, Student's t and chi-squared distributions with their density, cumulative and inverse cumulative functions; and the t, chi-squared and Kolmogorov-Smirnov tests, each returning the statistic, the degrees of freedom and the p-value as a value.  Nothing here prints, and nothing here draws its own entropy."
 
 license     = "Apache-2.0"

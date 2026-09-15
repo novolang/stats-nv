@@ -226,9 +226,9 @@ short result.
 - **Plotting.** [plot-nv](https://novo-lang.org/packages/plot-nv) draws
   these arrays.
 - **A microcontroller build.** A cumulative distribution needs the error
-  function, the incomplete gamma function and the incomplete beta
-  function. This package makes no device claim and ships no device
-  probe.
+  function, the incomplete gamma function and the incomplete beta function.
+  Nothing here is claimed to build for a device with no heap allocator, and
+  there is no `tests/embedded_probe.nv`.
 
 ## Related packages
 

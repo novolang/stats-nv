@@ -1,8 +1,5 @@
 // stdist_tests.nv — the API suite for the six distributions.
 //
-// RED ON PURPOSE: every body is a `todo()`, so each assertion reaches
-// `not implemented: stats-nv.stdist.<fn>`.
-//
 // The shape being pinned down is that a distribution IS its parameters
 // — `StNormal(0.0, 1.0)` is the standard normal with nothing else to
 // construct — that `cdf` and `quantile` are inverse, and that asking a

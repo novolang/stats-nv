@@ -45,6 +45,42 @@
 //  is built.  Bytes would push the uniform construction into this
 //  package and make the recorded object depend on a bit layout.
 
+use std.float
+use std.math
+use stdist
+use ndfloat
+use ndint
+use stfault
+
+// ── The seam with the array underneath ───────────────────────────────
+
+// An array over `xs` at `dims`, for the sample `from_uniforms` builds.
+// A refusal from the array underneath is carried whole rather than
+// restated, on stfault's terms.
+fn array_of(xs: [Float], dims: [Int]) -> Result<NdFloat, StFault>
+    match ndfloat.of_list(xs, dims)
+        Ok(a)  => Ok(a)
+        // cov: skip — dims is the list's own size, which of_list cannot refuse
+        Err(e) => Err(StArrayFault(e))
+
+// An integer array over `xs` at `dims`, for the positions the three
+// draws answer with, on `array_of`'s terms.
+fn positions_of(xs: [Int], dims: [Int]) -> Result<NdInt, StFault>
+    match ndint.of_list(xs, dims)
+        Ok(a)  => Ok(a)
+        // cov: skip — dims is the list's own size, which of_list cannot refuse
+        Err(e) => Err(StArrayFault(e))
+
+// A draw's uniform, or `StBadProbability` if it is not one.
+//
+// A uniform is on `[0, 1)`, and every draw here indexes a position with
+// it: a 1.0 would round up to a position past the end, so the check is
+// what keeps a caller's mistake a value rather than an index fault.
+fn uniform(u: Float) -> Result<Float, StFault>
+    if u < 0.0 or u >= 1.0
+        return Err(StBadProbability(u))
+    Ok(u)
+
 // A sample of this distribution, one value per uniform.
 //
 // Inverse-transform sampling: each uniform `u` becomes
@@ -70,7 +106,13 @@
 //         Err(e) => println(e.message())
 // ```
 pub fn from_uniforms(d: StDist, uniforms: [Float]) -> Result<NdFloat, StFault>
-    todo("stats-nv.stdraw.from_uniforms")
+    let dist = stdist.validate(d)!
+    var out: [Float] = []
+    for u in uniforms
+        let drawn = uniform(u)!
+        let v = stdist.quantile(dist, drawn)!
+        list.push(out, v)
+    array_of(out, [list.len(out)])
 
 // How many uniforms a draw of `n` values from this distribution needs.
 //
@@ -88,7 +130,10 @@ pub fn from_uniforms(d: StDist, uniforms: [Float]) -> Result<NdFloat, StFault>
 //     println("${stdraw.uniforms_needed(StNormal(0.0, 1.0), 100)}")
 // ```
 pub fn uniforms_needed(d: StDist, n: Int) -> Int
-    todo("stats-nv.stdraw.uniforms_needed")
+    // One per value for every distribution here, which is why the
+    // answer does not depend on `d` — the day one of them
+    // rejection-samples, this is the line that changes.
+    n
 
 // A permutation of `0 .. n`, from `n - 1` uniforms.
 //
@@ -110,7 +155,27 @@ pub fn uniforms_needed(d: StDist, n: Int) -> Int
 //         Err(e) => println(e.message())
 // ```
 pub fn shuffle_positions(n: Int, uniforms: [Float]) -> Result<NdInt, StFault>
-    todo("stats-nv.stdraw.shuffle_positions")
+    if n < 0
+        return Err(StBadParameter("the size of a shuffle", n as Float))
+    let needed = if n > 0
+        n - 1
+    else
+        0
+    if list.len(uniforms) < needed
+        return Err(StSampleTooSmall("a shuffle", needed, list.len(uniforms)))
+    var order: [Int] = []
+    for i in 0..n
+        list.push(order, i)
+    // Fisher-Yates: the uniform numbered `i` picks the partner for
+    // position `n - 1 - i`, out of the positions still ahead of it.
+    for i in 0..needed
+        let u = uniform(uniforms[i])!
+        let k = n - 1 - i
+        let j = float.to_int(math.floor(u * (k + 1) as Float))
+        let held = order[k]
+        order[k] = order[j]
+        order[j] = held
+    positions_of(order, [n])
 
 // `draws` positions in `0 .. n`, chosen WITH replacement.
 //
@@ -130,7 +195,17 @@ pub fn shuffle_positions(n: Int, uniforms: [Float]) -> Result<NdInt, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn bootstrap_positions(n: Int, draws: Int, uniforms: [Float]) -> Result<NdInt, StFault>
-    todo("stats-nv.stdraw.bootstrap_positions")
+    if n <= 0
+        return Err(StEmptySample("a bootstrap"))
+    if draws < 0
+        return Err(StBadParameter("the number of draws", draws as Float))
+    if list.len(uniforms) < draws
+        return Err(StSampleTooSmall("a bootstrap", draws, list.len(uniforms)))
+    var out: [Int] = []
+    for i in 0..draws
+        let u = uniform(uniforms[i])!
+        list.push(out, float.to_int(math.floor(u * n as Float)))
+    positions_of(out, [draws])
 
 // `take` positions out of `0 .. n`, chosen WITHOUT replacement.
 //
@@ -150,4 +225,26 @@ pub fn bootstrap_positions(n: Int, draws: Int, uniforms: [Float]) -> Result<NdIn
 //         Err(e) => println(e.message())
 // ```
 pub fn sample_positions(n: Int, take: Int, uniforms: [Float]) -> Result<NdInt, StFault>
-    todo("stats-nv.stdraw.sample_positions")
+    if n < 0
+        return Err(StBadParameter("the size of the pool", n as Float))
+    if take < 0
+        return Err(StBadParameter("the number to take", take as Float))
+    if take > n
+        return Err(StSampleTooSmall("a subsample", take, n))
+    if list.len(uniforms) < take
+        return Err(StSampleTooSmall("a subsample", take, list.len(uniforms)))
+    var pool: [Int] = []
+    for i in 0..n
+        list.push(pool, i)
+    // The first `take` steps of a shuffle: each uniform draws from the
+    // positions not yet taken, and the drawn one moves to the front of
+    // what is left, so no position can come out twice.
+    var out: [Int] = []
+    for i in 0..take
+        let u = uniform(uniforms[i])!
+        let j = i + float.to_int(math.floor(u * (n - i) as Float))
+        list.push(out, pool[j])
+        let held = pool[i]
+        pool[i] = pool[j]
+        pool[j] = held
+    positions_of(out, [take])

@@ -35,6 +35,135 @@
 // and it is the same rule dataframe-nv's summary uses — one definition,
 // two doors.
 
+use std.float
+use std.math
+use ndfloat
+use ndint
+use stfault
+
+// ── The guard every function here opens with ─────────────────────────
+
+// The values of a sample, or `StNotVector` naming the rank it has.
+// A matrix is not a sample, and the rank check is what says so once
+// rather than in eight places.
+fn values(what: Str, sample: NdFloat) -> Result<[Float], StFault>
+    if ndfloat.rank(sample) != 1
+        return Err(StNotVector(what, ndfloat.rank(sample)))
+    Ok(ndfloat.to_list(sample))
+
+// The values of a sample holding at least one, or `StEmptySample`
+// naming the statistic.  The mean of nothing has no answer.
+fn present(what: Str, sample: NdFloat) -> Result<[Float], StFault>
+    let xs = values(what, sample)!
+    if list.len(xs) == 0
+        return Err(StEmptySample(what))
+    Ok(xs)
+
+// ── The arithmetic the statistics are built from ─────────────────────
+
+// The sum of `xs` over how many there are.  A caller has refused the
+// empty sample, so the divisor is never zero.
+fn average(xs: [Float]) -> Float
+    var total = 0.0
+    for x in xs
+        total = total + x
+    total / list.len(xs) as Float
+
+// The sum of the squared deviations from `m`.  Variance, standard
+// deviation and the second moment of the skew are all this one number
+// over a count, so it is computed once and divided by whoever wants it.
+fn square_sum(xs: [Float], m: Float) -> Float
+    var total = 0.0
+    for x in xs
+        total = total + (x - m) * (x - m)
+    total
+
+// The sample's values ascending, as a new list.  The sample itself is
+// left as it was: every function here takes an unsorted sample.
+fn ascending(xs: [Float]) -> [Float]
+    list.sort(list.clone(xs))
+
+// The value at rank `q * (n - 1)` of ascending values, interpolated
+// between the two neighbours of a rank that is not whole.  This is
+// numpy's linear method, which is its default.
+fn at_rank(ordered: [Float], q: Float) -> Float
+    let h = q * (list.len(ordered) - 1) as Float
+    let lo = float.to_int(math.floor(h))
+    let hi = if lo + 1 < list.len(ordered)
+        lo + 1
+    else
+        lo
+    ordered[lo] + (h - lo as Float) * (ordered[hi] - ordered[lo])
+
+// The smaller of two values.  A NaN on either side wins, so that a
+// missing measurement is reported rather than dropped from a minimum.
+fn lesser(a: Float, b: Float) -> Float
+    if math.is_nan(a)
+        return a
+    if math.is_nan(b)
+        return b
+    math.min(a, b)
+
+// The larger of two values, on `lesser`'s NaN terms.
+fn greater(a: Float, b: Float) -> Float
+    if math.is_nan(a)
+        return a
+    if math.is_nan(b)
+        return b
+    math.max(a, b)
+
+// The smallest of `xs`, which holds at least one value.  NaN wins,
+// where `ndfloat.min` would skip it.
+fn smallest(xs: [Float]) -> Float
+    var lo = xs[0]
+    for x in xs
+        lo = lesser(lo, x)
+    lo
+
+// The largest of `xs`, on `smallest`'s NaN terms.
+fn largest(xs: [Float]) -> Float
+    var hi = xs[0]
+    for x in xs
+        hi = greater(hi, x)
+    hi
+
+// ── The comparison the position sort needs ───────────────────────────
+
+// Whether position `i` sorts before position `j` of the sample: by
+// value, and by position where the values are equal.  No two positions
+// compare equal, so the order is total and `list.sort_by` needs no
+// stability to give the same answer twice.
+fn by_value(xs: [Float], i: Int, j: Int) -> Int
+    if math.is_nan(xs[i])
+        if math.is_nan(xs[j])
+            return i - j
+        return 1
+    if math.is_nan(xs[j])
+        return 0 - 1
+    if xs[i] < xs[j]
+        return 0 - 1
+    if xs[i] > xs[j]
+        return 1
+    i - j
+
+// An array over `xs` at `dims`, which is the size the list came from.
+// A refusal from the array underneath is carried whole rather than
+// restated, on stfault's terms.
+fn array_of(xs: [Float], dims: [Int]) -> Result<NdFloat, StFault>
+    match ndfloat.of_list(xs, dims)
+        Ok(a)  => Ok(a)
+        // cov: skip — dims is the list's own size, which of_list cannot refuse
+        Err(e) => Err(StArrayFault(e))
+
+// An integer array over `xs` at `dims`, on `array_of`'s terms.
+fn positions_of(xs: [Int], dims: [Int]) -> Result<NdInt, StFault>
+    match ndint.of_list(xs, dims)
+        Ok(a)  => Ok(a)
+        // cov: skip — dims is the list's own size, which of_list cannot refuse
+        Err(e) => Err(StArrayFault(e))
+
+// ── The statistics ───────────────────────────────────────────────────
+
 // Everything `describe` reports about one sample, with the numbers that
 // may not exist typed as not existing.
 //
@@ -93,7 +222,8 @@ pub struct StSummary
 //         Err(e) => println(e.message())
 // ```
 pub fn mean(sample: NdFloat) -> Result<Float, StFault>
-    todo("stats-nv.stsummary.mean")
+    let xs = present("mean", sample)!
+    Ok(average(xs))
 
 // The middle value, or the mean of the two middle values.
 //
@@ -113,7 +243,7 @@ pub fn mean(sample: NdFloat) -> Result<Float, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn median(sample: NdFloat) -> Result<Float, StFault>
-    todo("stats-nv.stsummary.median")
+    quantile(sample, 0.5)
 
 // The value below which a `q` fraction of the sample falls, by LINEAR
 // interpolation.
@@ -146,7 +276,12 @@ pub fn median(sample: NdFloat) -> Result<Float, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn quantile(sample: NdFloat, q: Float) -> Result<Float, StFault>
-    todo("stats-nv.stsummary.quantile")
+    let xs = values("quantile", sample)!
+    if not (q >= 0.0 and q <= 1.0)
+        return Err(StBadQuantile(q))
+    if list.len(xs) == 0
+        return Err(StEmptySample("quantile"))
+    Ok(at_rank(ascending(xs), q))
 
 // The mean squared deviation from the mean, divided by `n - ddof`.
 //
@@ -166,7 +301,13 @@ pub fn quantile(sample: NdFloat, q: Float) -> Result<Float, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn variance(sample: NdFloat, ddof: Int) -> Result<Float, StFault>
-    todo("stats-nv.stsummary.variance")
+    let xs = values("variance", sample)!
+    let n = list.len(xs)
+    if n == 0
+        return Err(StEmptySample("variance"))
+    if n <= ddof
+        return Err(StSampleTooSmall("variance", ddof + 1, n))
+    Ok(square_sum(xs, average(xs)) / (n - ddof) as Float)
 
 // The square root of the variance at the same `ddof`.
 //
@@ -182,7 +323,8 @@ pub fn variance(sample: NdFloat, ddof: Int) -> Result<Float, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn sd(sample: NdFloat, ddof: Int) -> Result<Float, StFault>
-    todo("stats-nv.stsummary.sd")
+    let v = variance(sample, ddof)!
+    Ok(math.sqrt(v))
 
 // How lopsided the sample is: the Fisher-Pearson sample skewness.
 //
@@ -206,7 +348,21 @@ pub fn sd(sample: NdFloat, ddof: Int) -> Result<Float, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn skew(sample: NdFloat) -> Result<Float, StFault>
-    todo("stats-nv.stsummary.skew")
+    let xs = present("skew", sample)!
+    let n = list.len(xs)
+    if n < 3
+        return Err(StSampleTooSmall("skew", 3, n))
+    let m = average(xs)
+    var m2 = 0.0
+    var m3 = 0.0
+    for x in xs
+        let d = x - m
+        m2 = m2 + d * d
+        m3 = m3 + d * d * d
+    if m2 == 0.0
+        return Err(StNoVariance("skew"))
+    let nf = n as Float
+    Ok(m3 / nf / math.pow(m2 / nf, 1.5))
 
 // How two samples vary together, divided by `n - ddof`.
 //
@@ -226,7 +382,21 @@ pub fn skew(sample: NdFloat) -> Result<Float, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn covariance(left: NdFloat, right: NdFloat, ddof: Int) -> Result<Float, StFault>
-    todo("stats-nv.stsummary.covariance")
+    let a = values("covariance", left)!
+    let b = values("covariance", right)!
+    let n = list.len(a)
+    if n != list.len(b)
+        return Err(StLengthMismatch(n, list.len(b)))
+    if n == 0
+        return Err(StEmptySample("covariance"))
+    if n <= ddof
+        return Err(StSampleTooSmall("covariance", ddof + 1, n))
+    let ma = average(a)
+    let mb = average(b)
+    var total = 0.0
+    for i in 0..n
+        total = total + (a[i] - ma) * (b[i] - mb)
+    Ok(total / (n - ddof) as Float)
 
 // Pearson's correlation coefficient: the covariance over the product of
 // the two standard deviations.
@@ -252,7 +422,29 @@ pub fn covariance(left: NdFloat, right: NdFloat, ddof: Int) -> Result<Float, StF
 //         Err(e) => println(e.message())
 // ```
 pub fn correlation(left: NdFloat, right: NdFloat) -> Result<Float, StFault>
-    todo("stats-nv.stsummary.correlation")
+    let a = values("correlation", left)!
+    let b = values("correlation", right)!
+    let n = list.len(a)
+    if n != list.len(b)
+        return Err(StLengthMismatch(n, list.len(b)))
+    if n == 0
+        return Err(StEmptySample("correlation"))
+    let ma = average(a)
+    let mb = average(b)
+    var cross = 0.0
+    var left2 = 0.0
+    var right2 = 0.0
+    for i in 0..n
+        let da = a[i] - ma
+        let db = b[i] - mb
+        cross = cross + da * db
+        left2 = left2 + da * da
+        right2 = right2 + db * db
+    if left2 == 0.0
+        return Err(StNoVariance("the left sample of a correlation"))
+    if right2 == 0.0
+        return Err(StNoVariance("the right sample of a correlation"))
+    Ok(cross / math.sqrt(left2 * right2))
 
 // Every summary statistic at once, at the `ddof` the caller names.
 //
@@ -271,7 +463,25 @@ pub fn correlation(left: NdFloat, right: NdFloat) -> Result<Float, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn describe(sample: NdFloat, ddof: Int) -> Result<StSummary, StFault>
-    todo("stats-nv.stsummary.describe")
+    let xs = present("describe", sample)!
+    let n = list.len(xs)
+    let m = average(xs)
+    let ordered = ascending(xs)
+    let s2 = square_sum(xs, m)
+    var sd_v: ?Float = None
+    if n > ddof
+        sd_v = Some(math.sqrt(s2 / (n - ddof) as Float))
+    var skew_v: ?Float = None
+    if n >= 3 and s2 > 0.0
+        var s3 = 0.0
+        for x in xs
+            let d = x - m
+            s3 = s3 + d * d * d
+        let nf = n as Float
+        skew_v = Some(s3 / nf / math.pow(s2 / nf, 1.5))
+    Ok(StSummary { n: n, mean: m, sd: sd_v, min: smallest(xs),
+                   q25: at_rank(ordered, 0.25), median: at_rank(ordered, 0.5),
+                   q75: at_rank(ordered, 0.75), max: largest(xs), skew: skew_v })
 
 // The sample rescaled to mean 0 and standard deviation 1, at the given
 // `ddof`.
@@ -292,7 +502,16 @@ pub fn describe(sample: NdFloat, ddof: Int) -> Result<StSummary, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn standardise(sample: NdFloat, ddof: Int) -> Result<NdFloat, StFault>
-    todo("stats-nv.stsummary.standardise")
+    let xs = present("standardise", sample)!
+    let n = list.len(xs)
+    if n <= ddof
+        return Err(StSampleTooSmall("standardise", ddof + 1, n))
+    let m = average(xs)
+    let s2 = square_sum(xs, m)
+    if s2 == 0.0
+        return Err(StNoVariance("standardise"))
+    let s = math.sqrt(s2 / (n - ddof) as Float)
+    array_of(xs |> list.map(x => (x - m) / s), [n])
 
 // The sample sorted ascending, as a new array.
 //
@@ -315,7 +534,8 @@ pub fn standardise(sample: NdFloat, ddof: Int) -> Result<NdFloat, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn sorted(sample: NdFloat) -> Result<NdFloat, StFault>
-    todo("stats-nv.stsummary.sorted")
+    let xs = values("sorted", sample)!
+    array_of(ascending(xs), [list.len(xs)])
 
 // The positions that would sort the sample ascending.
 //
@@ -335,4 +555,10 @@ pub fn sorted(sample: NdFloat) -> Result<NdFloat, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn sort_positions(sample: NdFloat) -> Result<NdInt, StFault>
-    todo("stats-nv.stsummary.sort_positions")
+    let xs = values("sort_positions", sample)!
+    let n = list.len(xs)
+    var order: [Int] = []
+    for i in 0..n
+        list.push(order, i)
+    list.sort_by(order, (i, j) => by_value(xs, i, j))
+    positions_of(order, [n])

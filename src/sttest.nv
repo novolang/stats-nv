@@ -33,6 +33,117 @@
 // measured subset is the t tests, the chi-squared tests and the KS
 // tests; the rest wait for a notebook that is blocked.
 
+use std.math
+use stdist
+use stsummary
+use ndfloat
+use stfault
+
+// ── The guard every entry point opens with ───────────────────────────
+
+// The values of a rank-1 sample, or `StNotVector` naming the rank it
+// has.  Every test here starts at a sample, and saying what one is
+// once beats saying it in nine places.
+fn values(what: Str, sample: NdFloat) -> Result<[Float], StFault>
+    if ndfloat.rank(sample) != 1
+        return Err(StNotVector(what, ndfloat.rank(sample)))
+    Ok(ndfloat.to_list(sample))
+
+// The values of a sample holding at least one, or `StEmptySample`
+// naming the test.  A test over nothing has no statistic, and the
+// two-sample tests ask once per side so that the empty one is named.
+fn present(what: Str, sample: NdFloat) -> Result<[Float], StFault>
+    let xs = values(what, sample)!
+    if list.len(xs) == 0
+        return Err(StEmptySample(what))
+    Ok(xs)
+
+// ── The seam with the array underneath ───────────────────────────────
+
+// An array over `xs` at `dims`, for the one place here that builds
+// one: the differences a paired test works on.  A refusal from the
+// array underneath is carried whole rather than restated, on
+// stfault's terms.
+fn array_of(xs: [Float], dims: [Int]) -> Result<NdFloat, StFault>
+    match ndfloat.of_list(xs, dims)
+        Ok(a)  => Ok(a)
+        // cov: skip — dims is the list's own size, which of_list cannot refuse
+        Err(e) => Err(StArrayFault(e))
+
+// ── The result every test answers with ───────────────────────────────
+
+// The probability of a statistic at least this extreme, at the tail
+// asked for.  A two-sided p-value is twice the upper tail of the
+// absolute value — the definition for a symmetric reference, and the
+// one scipy's t tests report — capped at 1, which a statistic near
+// zero sends it past.
+fn probability_at(reference: StDist, statistic: Float, tail: StTail) -> Result<Float, StFault>
+    match tail
+        StLower    => stdist.cdf(reference, statistic)
+        StUpper    => stdist.tail(reference, statistic)
+        StTwoSided =>
+            let doubled = 2.0 * stdist.tail(reference, math.abs(statistic))!
+            Ok(math.min(doubled, 1.0))
+
+// The answered test: the statistic, its degrees of freedom, the
+// p-value at the tail asked for, and the reference it was compared
+// against.  Built in one place so that a field cannot drift between
+// two tests.
+fn result(reference: StDist, statistic: Float, df: Float,
+          tail: StTail) -> Result<StTestResult, StFault>
+    Ok(StTestResult { statistic: statistic, df: df,
+                      p_value: probability_at(reference, statistic, tail)!,
+                      tail: tail, reference: reference })
+
+// ── The one-sample statistic the t tests share ───────────────────────
+
+// The t statistic of a sample against a claimed mean, with the sample
+// standard deviation and `n - 1` degrees of freedom.  A paired test is
+// the same statistic on the differences, so it is written once here
+// and `what` names the test that will report a fault.
+//
+// `strict` is the one thing the two callers disagree on: the
+// one-sample test refuses a sample with no spread, the missing
+// denominator its doc promises, while the paired test answers with the
+// infinite statistic a constant non-zero difference really is.  A
+// difference set that is all zeros is 0/0 either way and is refused.
+fn one_sample(what: Str, sample: NdFloat, mu0: Float, tail: StTail,
+              strict: Bool) -> Result<StTestResult, StFault>
+    let xs = present(what, sample)!
+    let n = list.len(xs)
+    if n < 2
+        return Err(StSampleTooSmall(what, 2, n))
+    let m = stsummary.mean(sample)!
+    let sd = stsummary.sd(sample, 1)!
+    if sd == 0.0 and (strict or m == mu0)
+        return Err(StNoVariance(what))
+    let df = (n - 1) as Float
+    let statistic = (m - mu0) / (sd / math.sqrt(n as Float))
+    result(StStudentT(df), statistic, df, tail)
+
+// ── The Kolmogorov tail the KS tests share ───────────────────────────
+
+// The probability that a largest gap of `lam` or more arises by
+// chance, under the asymptotic Kolmogorov distribution the KS
+// statistic converges to.  The series alternates and is added until
+// its terms stop moving the sum; the answer is clamped, because the
+// early terms overshoot 1 for a gap near zero and cancellation can
+// take it just below 0 for a wide one.
+fn kolmogorov_q(lam: Float) -> Float
+    if lam <= 0.0
+        return 1.0
+    var sum = 0.0
+    var j = 1
+    while true
+        let term = 2.0 * math.exp(0.0 - 2.0 * j as Float * j as Float * lam * lam)
+        if j % 2 == 1
+            sum = sum + term
+        else
+            sum = sum - term
+        if term <= 1e-17 or j >= 200
+            return math.max(math.min(sum, 1.0), 0.0)
+        j = j + 1
+
 // Which alternative a test is against.
 //
 // ```novo
@@ -107,7 +218,7 @@ pub struct StTestResult
 //         Err(e) => println(e.message())
 // ```
 pub fn t_one_sample(sample: NdFloat, mu0: Float, tail: StTail) -> Result<StTestResult, StFault>
-    todo("stats-nv.sttest.t_one_sample")
+    one_sample("a one-sample t test", sample, mu0, tail, true)
 
 // Whether two independent samples have different means.
 //
@@ -139,7 +250,37 @@ pub fn t_one_sample(sample: NdFloat, mu0: Float, tail: StTail) -> Result<StTestR
 // ```
 pub fn t_two_sample(left: NdFloat, right: NdFloat, equal_variance: Bool,
                     tail: StTail) -> Result<StTestResult, StFault>
-    todo("stats-nv.sttest.t_two_sample")
+    let what = "a two-sample t test"
+    let a = present(what, left)!
+    let b = present(what, right)!
+    let n1 = list.len(a)
+    let n2 = list.len(b)
+    if n1 < 2 or n2 < 2
+        return Err(StSampleTooSmall(what, 2, math.min(n1, n2)))
+    let m1 = stsummary.mean(left)!
+    let m2 = stsummary.mean(right)!
+    let v1 = stsummary.variance(left, 1)!
+    let v2 = stsummary.variance(right, 1)!
+    let n1f = n1 as Float
+    let n2f = n2 as Float
+    // The squared standard error and the degrees of freedom that pair
+    // with it: `n1 + n2 - 2` for Student's test, the
+    // Welch-Satterthwaite approximation for Welch's.
+    var df = 0.0
+    var spread = 0.0
+    if equal_variance
+        df = (n1 + n2 - 2) as Float
+        spread = ((n1 - 1) as Float * v1 + (n2 - 1) as Float * v2) / df
+        spread = spread * (1.0 / n1f + 1.0 / n2f)
+    else
+        let s1 = v1 / n1f
+        let s2 = v2 / n2f
+        spread = s1 + s2
+        df = spread * spread / (s1 * s1 / (n1f - 1.0) + s2 * s2 / (n2f - 1.0))
+    if spread == 0.0
+        return Err(StNoVariance(what))
+    let statistic = (m1 - m2) / math.sqrt(spread)
+    result(StStudentT(df), statistic, df, tail)
 
 // Whether the differences between paired observations have a non-zero
 // mean.
@@ -161,7 +302,16 @@ pub fn t_two_sample(left: NdFloat, right: NdFloat, equal_variance: Bool,
 //         Err(e) => println(e.message())
 // ```
 pub fn t_paired(before: NdFloat, after: NdFloat, tail: StTail) -> Result<StTestResult, StFault>
-    todo("stats-nv.sttest.t_paired")
+    let what = "a paired t test"
+    let a = present(what, before)!
+    let b = present(what, after)!
+    let n = list.len(a)
+    if n != list.len(b)
+        return Err(StLengthMismatch(n, list.len(b)))
+    var differences: [Float] = []
+    for i in 0..n
+        list.push(differences, a[i] - b[i])
+    one_sample(what, array_of(differences, [n])!, 0.0, tail, false)
 
 // Whether observed counts differ from expected ones.
 //
@@ -191,7 +341,22 @@ pub fn t_paired(before: NdFloat, after: NdFloat, tail: StTail) -> Result<StTestR
 // ```
 pub fn chi_squared_fit(observed: NdFloat, expected: NdFloat,
                        ddof: Int) -> Result<StTestResult, StFault>
-    todo("stats-nv.sttest.chi_squared_fit")
+    let what = "a goodness-of-fit test"
+    let o = present(what, observed)!
+    let e = present(what, expected)!
+    let k = list.len(o)
+    if k != list.len(e)
+        return Err(StLengthMismatch(k, list.len(e)))
+    var statistic = 0.0
+    for i in 0..k
+        if e[i] <= 0.0
+            return Err(StBadParameter("an expected count", e[i]))
+        let gap = o[i] - e[i]
+        statistic = statistic + gap * gap / e[i]
+    let df = (k - 1 - ddof) as Float
+    if df < 1.0
+        return Err(StBadParameter("the degrees of freedom", df))
+    result(StChiSquared(df), statistic, df, StUpper)
 
 // Whether two categorical variables are independent, from their
 // contingency table.
@@ -219,7 +384,43 @@ pub fn chi_squared_fit(observed: NdFloat, expected: NdFloat,
 //         Err(e) => println(e.message())
 // ```
 pub fn chi_squared_independence(table: NdFloat) -> Result<StTestResult, StFault>
-    todo("stats-nv.sttest.chi_squared_independence")
+    let what = "a contingency table"
+    let rank = ndfloat.rank(table)
+    if rank != 2
+        return Err(StNotVector(what, rank))
+    let dims = ndfloat.shape(table).dims
+    let rows = dims[0]
+    let cols = dims[1]
+    // `to_list` reads the elements row-major, so the cell in row `r`
+    // and column `c` sits at `r * cols + c`.
+    let cells = ndfloat.to_list(table)
+    var row_totals: [Float] = []
+    for r in 0..rows
+        var total = 0.0
+        for c in 0..cols
+            total = total + cells[r * cols + c]
+        list.push(row_totals, total)
+    var col_totals: [Float] = []
+    for c in 0..cols
+        var total = 0.0
+        for r in 0..rows
+            total = total + cells[r * cols + c]
+        list.push(col_totals, total)
+    var grand = 0.0
+    for t in row_totals
+        grand = grand + t
+    if grand <= 0.0
+        return Err(StEmptySample(what))
+    var statistic = 0.0
+    for r in 0..rows
+        for c in 0..cols
+            let expected = row_totals[r] * col_totals[c] / grand
+            if expected == 0.0
+                return Err(StEmptySample(what))
+            let gap = cells[r * cols + c] - expected
+            statistic = statistic + gap * gap / expected
+    let df = ((rows - 1) * (cols - 1)) as Float
+    result(StChiSquared(df), statistic, df, StUpper)
 
 // Whether a sample could have come from a named distribution.
 //
@@ -251,7 +452,26 @@ pub fn chi_squared_independence(table: NdFloat) -> Result<StTestResult, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn ks_one_sample(sample: NdFloat, reference: StDist) -> Result<StTestResult, StFault>
-    todo("stats-nv.sttest.ks_one_sample")
+    let what = "a KS test"
+    let xs = present(what, sample)!
+    let ref = stdist.validate(reference)!
+    if stdist.support(ref) == StDiscrete
+        return Err(StWrongSupport(what))
+    let ordered = ndfloat.to_list(stsummary.sorted(sample)!)
+    let n = list.len(xs)
+    var statistic = 0.0
+    for i in 0..n
+        let below = stdist.cdf(ref, ordered[i])!
+        let above = (i + 1) as Float / n as Float - below
+        let lower = below - i as Float / n as Float
+        if above > statistic
+            statistic = above
+        if lower > statistic
+            statistic = lower
+    let size = n as Float
+    let p = kolmogorov_q(math.sqrt(size) * statistic)
+    Ok(StTestResult { statistic: statistic, df: size, p_value: p,
+                      tail: StUpper, reference: StChiSquared(size) })
 
 // Whether two samples could have come from the same distribution.
 //
@@ -282,7 +502,37 @@ pub fn ks_one_sample(sample: NdFloat, reference: StDist) -> Result<StTestResult,
 //         Err(e) => println(e.message())
 // ```
 pub fn ks_two_sample(left: NdFloat, right: NdFloat) -> Result<StTestResult, StFault>
-    todo("stats-nv.sttest.ks_two_sample")
+    let what = "a two-sample KS test"
+    let a = present(what, left)!
+    let b = present(what, right)!
+    let n1 = list.len(a)
+    let n2 = list.len(b)
+    var first = list.clone(a)
+    var second = list.clone(b)
+    list.sort(first)
+    list.sort(second)
+    // Walk both samples together, stepping over every tie in one
+    // step, and keep the widest gap between the two cumulative
+    // counts.
+    var statistic = 0.0
+    var i = 0
+    var j = 0
+    while i < n1 and j < n2
+        let next = if first[i] <= second[j]
+            first[i]
+        else
+            second[j]
+        while i < n1 and first[i] == next
+            i = i + 1
+        while j < n2 and second[j] == next
+            j = j + 1
+        let gap = math.abs(i as Float / n1 as Float - j as Float / n2 as Float)
+        if gap > statistic
+            statistic = gap
+    let size = (n1 * n2) as Float / (n1 + n2) as Float
+    let p = kolmogorov_q(math.sqrt(size) * statistic)
+    Ok(StTestResult { statistic: statistic, df: size, p_value: p,
+                      tail: StUpper, reference: StChiSquared(size) })
 
 // The same result's p-value recomputed at another tail.
 //
@@ -310,7 +560,15 @@ pub fn ks_two_sample(left: NdFloat, right: NdFloat) -> Result<StTestResult, StFa
 //         Err(e) => println(e.message())
 // ```
 pub fn at_tail(r: StTestResult, tail: StTail) -> Result<StTestResult, StFault>
-    todo("stats-nv.sttest.at_tail")
+    if r.tail == tail
+        return Ok(r)
+    // A chi-squared reference marks a test that measured a squared
+    // distance.  Only its upper tail means anything, and the KS tests
+    // report their reference the same way, so this is also what keeps
+    // a KS p-value from being recomputed as a chi-squared one.
+    match r.reference
+        StChiSquared(_) => Err(StWrongSupport("a tail other than the upper one"))
+        _               => result(r.reference, r.statistic, r.df, tail)
 
 // The interval that would contain the sample's mean `level` of the
 // time, under the t distribution.
@@ -335,4 +593,15 @@ pub fn at_tail(r: StTestResult, tail: StTail) -> Result<StTestResult, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn mean_interval(sample: NdFloat, level: Float) -> Result<NdFloat, StFault>
-    todo("stats-nv.sttest.mean_interval")
+    let what = "a mean interval"
+    let xs = present(what, sample)!
+    let n = list.len(xs)
+    if n < 2
+        return Err(StSampleTooSmall(what, 2, n))
+    if level <= 0.0 or level >= 1.0
+        return Err(StBadProbability(level))
+    let df = (n - 1) as Float
+    let centre = stsummary.mean(sample)!
+    let sd = stsummary.sd(sample, 1)!
+    let half = stdist.quantile(StStudentT(df), 0.5 + 0.5 * level)! * sd / math.sqrt(n as Float)
+    array_of([centre - half, centre + half], [2])

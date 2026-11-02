@@ -10,12 +10,6 @@ what each function means and the Rust crate
 sample it reads is an array from
 [ndarray-nv](https://novo-lang.org/packages/ndarray-nv).
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared
-with its full signature, but every body is a `todo()` that panics when
-called. The package is published so its design can be reviewed and
-depended on before it is implemented. Version 0.1.0 will be the first
-working release.
-
 ## What the three parts are
 
 A **sample** is a list of measurements. A **summary** is a number
@@ -105,13 +99,12 @@ fn main() [io]
                 Ok(p)  => println("P(Z <= 1.96) = ${p}")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: stats-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`. The tests are the
+specification the implementation was written to, and every one of them
+passes against it.
 
-`novo test --isolate` gives each test its own process, so the output
-names the function each one stopped at.
+`novo test --isolate` gives each test its own process, so a failure
+names the function it stopped at.
 
 ## What the package contains
 
@@ -250,14 +243,14 @@ short result.
 ## Tests
 
 ```bash
-novo test tests/stsummary_tests.nv    # 10 tests: the summaries and ddof
+novo test tests/stsummary_tests.nv    # 9 tests: the summaries and ddof
 novo test tests/stdist_tests.nv       # 10 tests: the six distributions
 novo test tests/sttest_tests.nv       # 11 tests: the seven tests and the draws
+novo test tests/stats_edge_tests.nv   # 17 tests: the refusals and the boundaries
 ```
 
 The expected values are scipy.stats's, with statrs's distribution
-vectors for the numerics. scipy's own test suite is the oracle the
-implementation will be run against.
+vectors for the numerics.
 
 The suite asserts that `ddof` of 0 and of 1 give different answers on
 the same sample, that a constant sample is refused rather than answered
@@ -265,28 +258,6 @@ NaN, that `cdf` and `quantile` invert each other, that asking a discrete
 distribution for a density is an error, that a test answers a value
 carrying its reference distribution, and that every draw consumes
 exactly the number of uniforms `uniforms_needed` promised.
-
-The tests compile today and fail at run, each on the
-`not implemented: stats-nv.<module>.<fn>` panic that is its body. That
-is the expected state of an interface release. They turn green one at a
-time as bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| `stdist.StDist`, `.StSupport`, `sttest.StTail`, `.StTestResult`, `stsummary.StSummary`, `stfault.StFault` | declared |
-| `stsummary.mean`, `.median`, `.quantile`, `.variance`, `.sd`, `.skew` | no |
-| `stsummary.covariance`, `.correlation`, `.describe`, `.standardise`, `.sorted`, `.sort_positions` | no |
-| `stdist.support`, `.validate`, `.name` | no |
-| `stdist.pdf`, `.pmf`, `.cdf`, `.tail`, `.quantile`, `.mean`, `.variance` | no |
-| `stdist.cdf_of`, `.pdf_of`, `.quantile_of` | no |
-| `sttest.t_one_sample`, `.t_two_sample`, `.t_paired` | no |
-| `sttest.chi_squared_fit`, `.chi_squared_independence` | no |
-| `sttest.ks_one_sample`, `.ks_two_sample` | no |
-| `sttest.at_tail`, `.mean_interval` | no |
-| `stdraw.from_uniforms`, `.uniforms_needed`, `.shuffle_positions`, `.bootstrap_positions`, `.sample_positions` | no |
-| `stfault`'s ten variants and its `Error` implementation | no |
 
 ## Licence
 

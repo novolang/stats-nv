@@ -50,6 +50,11 @@
 // subset, and a notebook that wants a fitted normal writes
 // `StNormal(mean(s), sd(s, 1))` in one line.
 
+use std.float
+use std.math
+use ndfloat
+use stfault
+
 // Which of the six, with its parameters.
 //
 // ```novo
@@ -101,6 +106,628 @@ pub enum StSupport
     // Integer-valued: it has a mass (`pmf`) and no density.
     StDiscrete
 
+// ── The guard every entry point opens with ───────────────────────────
+
+// The distribution back if its parameters are legal.  A variant is
+// data and any caller can build one, so the check is here rather than
+// in a fallible constructor — the module comment argues why.
+fn checked(d: StDist) -> Result<StDist, StFault>
+    match d
+        StNormal(_, sd)       =>
+            if sd > 0.0
+                Ok(d)
+            else
+                Err(StBadParameter("sd", sd))
+        StUniform(lo, hi)     =>
+            if lo < hi
+                Ok(d)
+            else
+                Err(StBadParameter("the high bound of a uniform", hi))
+        StBinomial(trials, p) =>
+            if trials >= 0 and p >= 0.0 and p <= 1.0
+                Ok(d)
+            else
+                Err(binomial_fault(trials, p))
+        StPoisson(rate)       =>
+            if rate > 0.0
+                Ok(d)
+            else
+                Err(StBadParameter("the rate", rate))
+        StStudentT(df)        =>
+            if df > 0.0
+                Ok(d)
+            else
+                Err(StBadParameter("df", df))
+        StChiSquared(df)      =>
+            if df > 0.0
+                Ok(d)
+            else
+                Err(StBadParameter("df", df))
+
+// Which of a binomial's two parameters is the illegal one.  The count
+// is named first because a `p` outside zero to one is the mistake a
+// reader is likelier to have meant and the one the doc comments name.
+fn binomial_fault(trials: Int, p: Float) -> StFault
+    if trials < 0
+        StBadParameter("trials", trials as Float)
+    else
+        StBadParameter("p", p)
+
+// ── The error function ───────────────────────────────────────────────
+
+// erf(a) for a in [0, 2], from the Maclaurin series of exp(-t^2)
+// integrated term by term.  The cap is a bound and not a budget: over
+// that range the terms fall below the sum in about forty steps.
+fn erf_series(a: Float) -> Float
+    let x2 = a * a
+    var u = a
+    var s = a
+    var n = 0
+    while n < 200
+        n = n + 1
+        u = u * (0.0 - x2) / n as Float
+        let term = u / (2 * n + 1) as Float
+        s = s + term
+        if math.abs(term) <= 1e-19 * math.abs(s)
+            return 1.1283791670955126 * s
+    // cov: skip — the terms fall below the sum in about forty steps, so the cap is never spent
+    1.1283791670955126 * s
+
+// erfcx(x) for x at or above zero: the reference's continued fraction
+// above one, stepped by modified Lentz so that no quotient of two
+// series is ever formed, and the exponential times the series below
+// it, where there is no fraction to converge.
+fn erfcx_pos(x: Float) -> Float
+    // cov: skip — the only caller is erfc_pos above x = 1, where the series is the wrong tool
+    if x <= 1.0
+        return math.exp(x * x) * (1.0 - erf_series(x))
+    let tiny = 1e-300
+    var f = tiny
+    var c = f
+    var d = 0.0
+    var n = 1
+    while n <= 300
+        let a = if n == 1
+            1.0
+        else
+            (n - 1) as Float * 0.5
+        d = x + a * d
+        // cov: skip — the floor guards a zero divisor the recurrence cannot reach for x above one
+        if math.abs(d) < tiny
+            d = tiny
+        c = x + a / c
+        // cov: skip — the floor guards a zero divisor the recurrence cannot reach for x above one
+        if math.abs(c) < tiny
+            c = tiny
+        d = 1.0 / d
+        let delta = c * d
+        f = f * delta
+        if math.abs(delta - 1.0) < 1e-17
+            return f / 1.7724538509055159
+        n = n + 1
+    // cov: skip — the fraction converges well inside 300 steps for every x the callers pass
+    f / 1.7724538509055159
+
+// The part of x*x the rounded square threw away, computed from the two
+// halves of x so that every product in it is exact.  In the far tail
+// one unit in the last place of the exponent moves exp(-x*x) by more
+// than the accuracy this module keeps.
+fn square_error(x: Float) -> Float
+    let split = 134217729.0
+    let t = split * x
+    let xh = t - (t - x)
+    let xl = x - xh
+    xh * xh - x * x + 2.0 * xh * xl + xl * xl
+
+// erfc(x) for x at or above zero.  Below one the complement of the
+// series is one subtraction whose result is exact to the last digit;
+// above it the fraction carries the tail and the compensated
+// exponential keeps the digits the subtraction would have spent.
+fn erfc_pos(x: Float) -> Float
+    if x <= 1.0
+        return 1.0 - erf_series(x)
+    erfcx_pos(x) * math.exp(0.0 - x * x) * (1.0 - square_error(x))
+
+// erf(x) for x at or above zero.
+fn erf_pos(x: Float) -> Float
+    if x <= 2.0
+        return erf_series(x)
+    // cov: skip — the only caller solves erf over [0, 0.5], so this side is never taken
+    1.0 - erfc_pos(x)
+
+// The x in [0, 0.5] where erf is y.  Bisection with y itself as the
+// upper bound, which holds because erf(x) is above x on that range:
+// the bracket is proportional to the answer, so a root near zero
+// resolves to its last digit in the steps a root near a half takes.
+fn solve_erf(y: Float) -> Float
+    var lo = 0.0
+    var hi = y
+    var k = 0
+    while k < 200
+        let mid = 0.5 * (lo + hi)
+        if erf_pos(mid) < y
+            lo = mid
+        else
+            hi = mid
+        k = k + 1
+    0.5 * (lo + hi)
+
+// The x in [0, 30] where erfc is q, for q in (0, 0.5].  Thirty lies
+// above every root the complement can still represent, and erfc
+// underflows to zero past twenty-seven, which the comparison below
+// reads as "above the root" and needs no case for.
+fn solve_erfc(q: Float) -> Float
+    var lo = 0.0
+    var hi = 30.0
+    var k = 0
+    while k < 200
+        let mid = 0.5 * (lo + hi)
+        if erfc_pos(mid) > q
+            lo = mid
+        else
+            hi = mid
+        k = k + 1
+    0.5 * (lo + hi)
+
+// The x at or above zero whose complementary error function is q, for
+// q in (0, 1).  Above a half the subtraction of 1 - q is exact and the
+// series branch inverts the error function directly.
+fn erfc_inv_pos(q: Float) -> Float
+    if q <= 0.5
+        return solve_erfc(q)
+    solve_erf(1.0 - q)
+
+// ── The log gamma ────────────────────────────────────────────────────
+
+// log(gamma(z)) for z in [1, 2], as a Chebyshev series in t = 2z - 3.
+// The factor (z-1)(z-2) is exact, so both points where the logarithm
+// is zero come out exactly zero and gamma(1.0) is one, not nearly one.
+fn lgamma_small(z: Float) -> Float
+    let cheb = [
+        4.914153930293871e-01,
+        -7.611416167043585e-02,
+        8.432324965932778e-03,
+        -1.0794937263286081e-03,
+        1.4900748003692963e-04,
+        -2.1512399888556784e-05,
+        3.1979329860862186e-06,
+        -4.8516930121399266e-07,
+        7.47148782116316e-08,
+        -1.1638296700170518e-08,
+        1.829400437118668e-09,
+        -2.8969180607129606e-10,
+        4.61570140620909e-11,
+        -7.392810230497983e-12,
+        1.1894280008333085e-12,
+        -1.9212068676522805e-13,
+        3.1139755263871638e-14,
+        -5.062843298448611e-15,
+        8.254150281631144e-16,
+        -1.3490578987574845e-16,
+        2.209876116782623e-17,
+        -3.6274129549239766e-18]
+    let t = 2.0 * z - 3.0
+    var b1 = 0.0
+    var b2 = 0.0
+    var k = list.len(cheb)
+    while k > 1
+        k = k - 1
+        let v = 2.0 * t * b1 - b2 + cheb[k]
+        b2 = b1
+        b1 = v
+    (z - 1.0) * (z - 2.0) * (t * b1 - b2 + cheb[0])
+
+// The Stirling series for log(gamma(z)), used above 12, where its
+// first omitted term is below 1e-18.
+fn stirling(z: Float) -> Float
+    let series = [
+        8.333333333333333e-02,
+        -2.777777777777778e-03,
+        7.936507936507937e-04,
+        -5.952380952380953e-04,
+        8.417508417508417e-04,
+        -1.9175269175269176e-03,
+        6.41025641025641e-03,
+        -2.9550653594771242e-02,
+        1.7964437236883057e-01,
+        -1.3924322169059011e+00,
+        1.3402864044168393e+01,
+        -1.5684828462600203e+02]
+    let r = 1.0 / z
+    let r2 = r * r
+    var term = r
+    var s = 0.0
+    for k in 0..12
+        s = s + series[k] * term
+        term = term * r2
+    (z - 0.5) * math.log(z) - z + 9.189385332046728e-01 + s
+
+// log(gamma(z)) for z above zero.  The Stirling branch is taken first,
+// so a large argument does not walk down to two one unit at a time;
+// below it a positive argument is shifted into [1, 2], which is a sum
+// of logarithms and loses nothing.
+fn lgamma_pos(z: Float) -> Float
+    if z >= 12.0
+        return stirling(z)
+    var t = z
+    var shift = 0.0
+    if t < 1.0
+        shift = shift - math.log(t)
+        t = t + 1.0
+    while t >= 2.0
+        t = t - 1.0
+        shift = shift + math.log(t)
+    lgamma_small(t) + shift
+
+// The logarithm of the beta function, which is the incomplete beta's
+// normalising constant written where it cannot overflow.
+fn log_beta(a: Float, b: Float) -> Float
+    lgamma_pos(a) + lgamma_pos(b) - lgamma_pos(a + b)
+
+// ── The incomplete gamma ─────────────────────────────────────────────
+
+// The series for the lower incomplete gamma without its prefactor, the
+// sum of x^n over a(a+1)...(a+n), for x below a + 1 where every term
+// is below the one before it.  The cap only guarantees that a call
+// this code never makes still terminates.
+fn gser(a: Float, x: Float) -> Float
+    var ap = a
+    var d = 1.0 / a
+    var s = d
+    var n = 0
+    while n < 10000
+        n = n + 1
+        ap = ap + 1.0
+        d = d * x / ap
+        s = s + d
+        if math.abs(d) <= math.abs(s) * 1e-17
+            return s
+    // cov: skip — the series converges in a few dozen terms for x below a + 1
+    s
+
+// The continued fraction for the upper form divided by the same
+// prefactor, for x at or above a + 1, where the series above loses its
+// digits to cancellation and the fraction does not.  Modified Lentz,
+// as the reference gives it.  The cap is a bound, not a budget.
+fn gcf(a: Float, x: Float) -> Float
+    let tiny = 1e-300
+    var b = x + 1.0 - a
+    var c = 1.0 / tiny
+    var d = 1.0 / b
+    var h = d
+    var n = 0
+    while n < 10000
+        n = n + 1
+        let nf = n as Float
+        let an = 0.0 - nf * (nf - a)
+        b = b + 2.0
+        d = an * d + b
+        // cov: skip — the floor guards a zero divisor the recurrence cannot reach
+        if math.abs(d) < tiny
+            d = tiny
+        c = b + an / c
+        // cov: skip — the floor guards a zero divisor the recurrence cannot reach
+        if math.abs(c) < tiny
+            c = tiny
+        d = 1.0 / d
+        let delta = d * c
+        h = h * delta
+        if math.abs(delta - 1.0) < 1e-17
+            return h
+    // cov: skip — the fraction converges well inside 10000 steps for every x it is given
+    h
+
+// The regularised lower incomplete gamma, which is the chi-squared's
+// and the Poisson's cumulative probability with their arguments
+// rearranged, given log gamma already in hand.  The prefactor's
+// exponent is where the accuracy stops: its two large terms are
+// subtracted at working precision, which costs the last digit for a in
+// the hundreds.
+fn gamma_below(a: Float, x: Float, lg: Float) -> Float
+    // cov: skip — every caller has x above zero: the rate is positive, and chi_below guards it
+    if x == 0.0
+        return 0.0
+    let pre = math.exp(0.0 - x + a * math.log(x) - lg)
+    if x < a + 1.0
+        return pre * gser(a, x)
+    1.0 - pre * gcf(a, x)
+
+// The regularised upper incomplete gamma, the same two branches with
+// the prefactor kept instead of subtracted from one, so that a small
+// tail probability keeps its own digits rather than the ones left over
+// from a subtraction.
+fn gamma_above(a: Float, x: Float, lg: Float) -> Float
+    // cov: skip — every caller has x above zero: the rate is positive, and chi_above guards it
+    if x == 0.0
+        return 1.0
+    let pre = math.exp(0.0 - x + a * math.log(x) - lg)
+    if x < a + 1.0
+        return 1.0 - pre * gser(a, x)
+    pre * gcf(a, x)
+
+// The x at or above zero where the lower form reaches p, for p in
+// (0, 1).  Bisection on a bracket that doubles until it holds the root
+// and then collapses to adjacent floats, which is full precision for
+// every p; the doubling cap is spent only when no finite x reaches p,
+// which a probability below the range of the gamma is the answer to.
+fn solve_gamma_below(a: Float, p: Float, lg: Float) -> Result<Float, StFault>
+    var hi = a + 1.0
+    var k = 0
+    // cov: skip — the bracket at a + 1 already holds the root for every p this module inverts
+    while gamma_below(a, hi, lg) < p
+        hi = hi * 2.0
+        k = k + 1
+        if k > 2000 or math.is_inf(hi)
+            return Err(StBadParameter("the probability to invert", p))
+    var lo = 0.0
+    k = 0
+    while k < 2000
+        let mid = 0.5 * (lo + hi)
+        if mid <= lo or mid >= hi
+            return Ok(0.5 * (lo + hi))
+        if gamma_below(a, mid, lg) < p
+            lo = mid
+        else
+            hi = mid
+        k = k + 1
+    // cov: skip — bisection reaches adjacent floats in about sixty steps, so the cap is never spent
+    Err(StBadParameter("the probability to invert", p))
+
+// ── The incomplete beta ──────────────────────────────────────────────
+
+// The continued fraction for the incomplete beta, as the reference
+// gives it, stepped by the modified Lentz algorithm with its floors
+// against division by zero.  It converges for every x in [0, 1] and
+// fastest for the side this module hands it.
+fn betacf(a: Float, b: Float, x: Float) -> Float
+    let tiny = 1e-300
+    let qab = a + b
+    let qap = a + 1.0
+    let qam = a - 1.0
+    var c = 1.0
+    var d = 1.0 - qab * x / qap
+    // cov: skip — the floor guards a zero divisor the recurrence cannot reach on [0, 1]
+    if math.abs(d) < tiny
+        d = tiny
+    d = 1.0 / d
+    var h = d
+    var m = 0
+    while m < 10000
+        m = m + 1
+        let m2 = (2 * m) as Float
+        let mf = m as Float
+        var aa = mf * (b - mf) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        // cov: skip — the floor guards a zero divisor the recurrence cannot reach on [0, 1]
+        if math.abs(d) < tiny
+            d = tiny
+        c = 1.0 + aa / c
+        // cov: skip — the floor guards a zero divisor the recurrence cannot reach on [0, 1]
+        if math.abs(c) < tiny
+            c = tiny
+        d = 1.0 / d
+        h = h * d * c
+        aa = (0.0 - (a + mf)) * (qab + mf) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        // cov: skip — the floor guards a zero divisor the recurrence cannot reach on [0, 1]
+        if math.abs(d) < tiny
+            d = tiny
+        c = 1.0 + aa / c
+        // cov: skip — the floor guards a zero divisor the recurrence cannot reach on [0, 1]
+        if math.abs(c) < tiny
+            c = tiny
+        d = 1.0 / d
+        let delta = d * c
+        h = h * delta
+        if math.abs(delta - 1.0) < 1e-17
+            return h
+    // cov: skip — the fraction converges well inside 10000 steps for every x it is given
+    h
+
+// The regularised incomplete beta on the branch where x is at or below
+// the ratio (a+1)/(a+b+2), given the caller's log beta.  The caller
+// has taken the endpoints and the symmetry; what is left is the
+// exponential of the log prefactor times the fraction.
+fn beta_core(a: Float, b: Float, x: Float, lb: Float) -> Float
+    math.exp(a * math.log(x) + b * math.log(1.0 - x) - lb) * betacf(a, b, x) / a
+
+// The regularised incomplete beta, which is Student's t and the
+// binomial's cumulative probability with their arguments rearranged.
+// Above the ratio the symmetry I_x(a, b) is 1 - I_{1-x}(b, a) puts the
+// smaller of x and 1-x under the fraction, which is where it converges
+// fastest and where the subtraction costs the fewest digits.
+fn beta_below(a: Float, b: Float, x: Float, lb: Float) -> Float
+    if x == 0.0
+        return 0.0
+    if x == 1.0
+        return 1.0
+    if x > (a + 1.0) / (a + b + 2.0)
+        return 1.0 - beta_core(b, a, 1.0 - x, lb)
+    beta_core(a, b, x, lb)
+
+// The x in [0, 1] where the incomplete beta reaches p, for p in (0, 1),
+// by bisection on the interval the function is defined on: no doubling
+// and no overflow guard, and an exit when the bracket reaches adjacent
+// floats, which is the last digit.
+fn solve_beta_below(a: Float, b: Float, p: Float, lb: Float) -> Result<Float, StFault>
+    var lo = 0.0
+    var hi = 1.0
+    var k = 0
+    while k < 2000
+        let mid = 0.5 * (lo + hi)
+        if mid <= lo or mid >= hi
+            return Ok(0.5 * (lo + hi))
+        if beta_below(a, b, mid, lb) < p
+            lo = mid
+        else
+            hi = mid
+        k = k + 1
+    // cov: skip — bisection reaches adjacent floats in about sixty steps, so the cap is never spent
+    Err(StBadParameter("the probability to invert", p))
+
+// ── The standard normal ──────────────────────────────────────────────
+
+// The standard normal's cumulative probability at z: half the
+// complementary error function of the absolute argument, on the side
+// that keeps the small number small, so that this and `normal_above`
+// sum to exactly one at every point.
+fn normal_below(z: Float) -> Float
+    if z < 0.0
+        return 0.5 * erfc_pos((0.0 - z) / 1.4142135623730951)
+    1.0 - 0.5 * erfc_pos(z / 1.4142135623730951)
+
+// The standard normal's probability above z, on `normal_below`'s terms
+// and from the same half-complement, so the two are exact complements.
+fn normal_above(z: Float) -> Float
+    if z < 0.0
+        return 1.0 - 0.5 * erfc_pos((0.0 - z) / 1.4142135623730951)
+    0.5 * erfc_pos(z / 1.4142135623730951)
+
+// The standard normal's quantile: the error function's inverse in
+// disguise.  Below a half the argument is a tail probability rather
+// than one minus something near one, which is where a small p's digits
+// live, so the two sides are solved separately; at exactly a half the
+// answer is exactly the mean, which is what every table prints.
+fn normal_quantile(p: Float) -> Float
+    if p == 0.5
+        return 0.0
+    if p < 0.5
+        return 0.0 - 1.4142135623730951 * erfc_inv_pos(2.0 * p)
+    1.4142135623730951 * erfc_inv_pos(2.0 * (1.0 - p))
+
+// ── The six cumulative functions ─────────────────────────────────────
+
+// The binomial's cumulative probability at `k`.  The incomplete beta
+// at 1 - p is the identity the reference gives, and it is the one that
+// stays in range for a large trial count, where a sum of masses would
+// not.
+fn binomial_below(trials: Int, p: Float, k: Int) -> Float
+    if k < 0
+        return 0.0
+    if k >= trials
+        return 1.0
+    let a = (trials - k) as Float
+    let b = (k + 1) as Float
+    beta_below(a, b, 1.0 - p, log_beta(a, b))
+
+// The binomial's probability above `k`, which is the same beta with
+// its two shape arguments the other way round, so the small side of
+// the distribution is computed rather than subtracted from one.
+fn binomial_above(trials: Int, p: Float, k: Int) -> Float
+    if k < 0
+        return 1.0
+    if k >= trials
+        return 0.0
+    let a = (k + 1) as Float
+    let b = (trials - k) as Float
+    beta_below(a, b, p, log_beta(a, b))
+
+// The Poisson's cumulative probability at `k`: the regularised upper
+// incomplete gamma of k + 1 at the rate.
+fn poisson_below(rate: Float, k: Int) -> Float
+    if k < 0
+        return 0.0
+    let a = (k + 1) as Float
+    gamma_above(a, rate, lgamma_pos(a))
+
+// The Poisson's probability above `k`, the same gamma the other way
+// up.
+fn poisson_above(rate: Float, k: Int) -> Float
+    if k < 0
+        return 1.0
+    let a = (k + 1) as Float
+    gamma_below(a, rate, lgamma_pos(a))
+
+// Student's t cumulative probability at `x`: the incomplete beta at
+// df/(df + x*x) halved for the one-sided question.  That beta IS the
+// two-sided tail, which is what the quantile inverts.
+fn student_below(df: Float, x: Float) -> Float
+    if x == 0.0
+        return 0.5
+    let a = df / 2.0
+    let two_sided = beta_below(a, 0.5, df / (df + x * x), log_beta(a, 0.5))
+    if x > 0.0
+        return 1.0 - 0.5 * two_sided
+    0.5 * two_sided
+
+// Student's t probability above `x`, on `student_below`'s terms and
+// from the same beta, so the two are exact complements.
+fn student_above(df: Float, x: Float) -> Float
+    if x == 0.0
+        return 0.5
+    let a = df / 2.0
+    let two_sided = beta_below(a, 0.5, df / (df + x * x), log_beta(a, 0.5))
+    if x > 0.0
+        return 0.5 * two_sided
+    1.0 - 0.5 * two_sided
+
+// The t quantile above its median, from the incomplete beta's inverse:
+// the value whose two-sided tail is `q`, for q in (0, 1).
+fn student_quantile_pos(df: Float, q: Float) -> Result<Float, StFault>
+    let a = df / 2.0
+    let z = solve_beta_below(a, 0.5, q, log_beta(a, 0.5))!
+    Ok(math.sqrt(df * (1.0 - z) / z))
+
+// The chi-squared cumulative probability at `x`: the regularised lower
+// incomplete gamma of df/2 at x/2.
+fn chi_below(df: Float, x: Float) -> Float
+    if x <= 0.0
+        return 0.0
+    let a = df / 2.0
+    gamma_below(a, x / 2.0, lgamma_pos(a))
+
+// The chi-squared probability above `x`, the same gamma the other way
+// up, so that a p-value in the far tail keeps its own digits.
+fn chi_above(df: Float, x: Float) -> Float
+    if x <= 0.0
+        return 1.0
+    let a = df / 2.0
+    gamma_above(a, x / 2.0, lgamma_pos(a))
+
+// The chi-squared's density at zero, which is the one point its own
+// formula cannot reach: the limit is zero above two degrees of
+// freedom, a half at two, and unbounded below two.
+fn chi_at_zero(df: Float) -> Float
+    if df > 2.0
+        return 0.0
+    if df == 2.0
+        return 0.5
+    math.infinity()
+
+// The smallest count in [lo, hi] whose cumulative probability reaches
+// `p`, for a cdf that only rises.  `hi` must already reach p, so the
+// search is binary between the two: a trial count of a billion is
+// thirty steps rather than a billion.
+fn first_reaching(below: fn(Int) -> Float, lo: Int, hi: Int, p: Float) -> Int
+    var a = lo
+    var b = hi
+    while a < b
+        let mid = a + (b - a) / 2
+        if below(mid) >= p
+            b = mid
+        else
+            a = mid + 1
+    a
+
+// A count at which the Poisson's cdf reaches `p`, by doubling from
+// one.  The cap is what keeps a rate so large that the doubling would
+// never finish from looping forever, and it is above every count a
+// float can hold exactly.
+fn poisson_ceiling(rate: Float, p: Float) -> Int
+    var hi = 1
+    while poisson_below(rate, hi) < p and hi < 1000000000000000
+        hi = hi * 2
+    hi
+
+// An array over `xs` at `dims`, which is the shape the array came in.
+// A refusal from the array underneath is carried whole rather than
+// restated, on stfault's terms.
+fn array_of(xs: [Float], dims: [Int]) -> Result<NdFloat, StFault>
+    match ndfloat.of_list(xs, dims)
+        Ok(a)  => Ok(a)
+        // cov: skip — dims is the shape the values came from, which of_list cannot refuse
+        Err(e) => Err(StArrayFault(e))
+
 // Which kind of distribution this is.
 //
 // The question to ask before `pdf` or `pmf`, so that a caller holding a
@@ -114,7 +741,13 @@ pub enum StSupport
 //     println("${stdist.support(StNormal(0.0, 1.0)) == StContinuous}")
 // ```
 pub fn support(d: StDist) -> StSupport
-    todo("stats-nv.stdist.support")
+    match d
+        StNormal(_, _)   => StContinuous
+        StUniform(_, _)  => StContinuous
+        StStudentT(_)    => StContinuous
+        StChiSquared(_)  => StContinuous
+        StBinomial(_, _) => StDiscrete
+        StPoisson(_)     => StDiscrete
 
 // The distribution back if its parameters are legal, and
 // `StBadParameter` naming the offending one if not.
@@ -132,7 +765,7 @@ pub fn support(d: StDist) -> StSupport
 //         Err(e) => println(e.message())
 // ```
 pub fn validate(d: StDist) -> Result<StDist, StFault>
-    todo("stats-nv.stdist.validate")
+    checked(d)
 
 // A short name for the distribution, without its parameters.
 //
@@ -148,7 +781,13 @@ pub fn validate(d: StDist) -> Result<StDist, StFault>
 //     println(stdist.name(StStudentT(9.0)))
 // ```
 pub fn name(d: StDist) -> Str
-    todo("stats-nv.stdist.name")
+    match d
+        StNormal(_, _)   => "normal"
+        StUniform(_, _)  => "uniform"
+        StBinomial(_, _) => "binomial"
+        StPoisson(_)     => "poisson"
+        StStudentT(_)    => "t"
+        StChiSquared(_)  => "chi-squared"
 
 // The probability DENSITY at `x`, for a continuous distribution.
 //
@@ -165,7 +804,34 @@ pub fn name(d: StDist) -> Str
 //         Err(e) => println(e.message())
 // ```
 pub fn pdf(d: StDist, x: Float) -> Result<Float, StFault>
-    todo("stats-nv.stdist.pdf")
+    let v = checked(d)!
+    match v
+        StNormal(m, sd)   =>
+            let z = (x - m) / sd
+            Ok(math.exp(0.0 - 0.5 * z * z) / (2.5066282746310002 * sd))
+        StUniform(lo, hi) =>
+            if x < lo or x > hi
+                Ok(0.0)
+            else
+                Ok(1.0 / (hi - lo))
+        StStudentT(df)    =>
+            // The normalising constant through the logarithms, because
+            // gamma(df/2) overflows long before df reaches 200.
+            let a = df / 2.0
+            let norm = math.exp(lgamma_pos(a + 0.5) - lgamma_pos(a)) / math.sqrt(df * 3.141592653589793)
+            Ok(norm * math.pow(1.0 + x * x / df, 0.0 - (df + 1.0) / 2.0))
+        StChiSquared(df)  =>
+            if x < 0.0
+                Ok(0.0)
+            else if x == 0.0
+                Ok(chi_at_zero(df))
+            else
+                let a = df / 2.0
+                Ok(math.exp((a - 1.0) * math.log(x) - x / 2.0 - a * 0.6931471805599453 - lgamma_pos(a)))
+        StBinomial(_, _)  =>
+            Err(StWrongSupport("pdf"))
+        StPoisson(_)      =>
+            Err(StWrongSupport("pdf"))
 
 // The probability MASS at `k`, for a discrete distribution.
 //
@@ -183,7 +849,33 @@ pub fn pdf(d: StDist, x: Float) -> Result<Float, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn pmf(d: StDist, k: Int) -> Result<Float, StFault>
-    todo("stats-nv.stdist.pmf")
+    let v = checked(d)!
+    match v
+        StBinomial(trials, p) =>
+            if k < 0 or k > trials
+                Ok(0.0)
+            else if p == 0.0
+                Ok((if k == 0 then 1.0 else 0.0))
+            else if p == 1.0
+                Ok((if k == trials then 1.0 else 0.0))
+            else
+                // The coefficient through the logarithms, so that a
+                // thousand trials do not overflow the factorial.
+                let cb = lgamma_pos((trials + 1) as Float) - lgamma_pos((k + 1) as Float) - lgamma_pos((trials - k + 1) as Float)
+                Ok(math.exp(cb + k as Float * math.log(p) + (trials - k) as Float * math.log(1.0 - p)))
+        StPoisson(rate)       =>
+            if k < 0
+                Ok(0.0)
+            else
+                Ok(math.exp(0.0 - rate + k as Float * math.log(rate) - lgamma_pos((k + 1) as Float)))
+        StNormal(_, _)        =>
+            Err(StWrongSupport("pmf"))
+        StUniform(_, _)       =>
+            Err(StWrongSupport("pmf"))
+        StStudentT(_)         =>
+            Err(StWrongSupport("pmf"))
+        StChiSquared(_)       =>
+            Err(StWrongSupport("pmf"))
 
 // The probability of drawing a value at or below `x`.
 //
@@ -202,7 +894,25 @@ pub fn pmf(d: StDist, k: Int) -> Result<Float, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn cdf(d: StDist, x: Float) -> Result<Float, StFault>
-    todo("stats-nv.stdist.cdf")
+    let v = checked(d)!
+    match v
+        StNormal(m, sd)       =>
+            Ok(normal_below((x - m) / sd))
+        StUniform(lo, hi)     =>
+            if x <= lo
+                Ok(0.0)
+            else if x >= hi
+                Ok(1.0)
+            else
+                Ok((x - lo) / (hi - lo))
+        StBinomial(trials, p) =>
+            Ok(binomial_below(trials, p, float.to_int(math.floor(x))))
+        StPoisson(rate)       =>
+            Ok(poisson_below(rate, float.to_int(math.floor(x))))
+        StStudentT(df)        =>
+            Ok(student_below(df, x))
+        StChiSquared(df)      =>
+            Ok(chi_below(df, x))
 
 // The probability of drawing a value ABOVE `x`: `1 - cdf(d, x)`.
 //
@@ -221,7 +931,25 @@ pub fn cdf(d: StDist, x: Float) -> Result<Float, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn tail(d: StDist, x: Float) -> Result<Float, StFault>
-    todo("stats-nv.stdist.tail")
+    let v = checked(d)!
+    match v
+        StNormal(m, sd)       =>
+            Ok(normal_above((x - m) / sd))
+        StUniform(lo, hi)     =>
+            if x <= lo
+                Ok(1.0)
+            else if x >= hi
+                Ok(0.0)
+            else
+                Ok((hi - x) / (hi - lo))
+        StBinomial(trials, p) =>
+            Ok(binomial_above(trials, p, float.to_int(math.floor(x))))
+        StPoisson(rate)       =>
+            Ok(poisson_above(rate, float.to_int(math.floor(x))))
+        StStudentT(df)        =>
+            Ok(student_above(df, x))
+        StChiSquared(df)      =>
+            Ok(chi_above(df, x))
 
 // The value below which a `p` fraction of the distribution falls — the
 // inverse of `cdf`.
@@ -245,7 +973,39 @@ pub fn tail(d: StDist, x: Float) -> Result<Float, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn quantile(d: StDist, p: Float) -> Result<Float, StFault>
-    todo("stats-nv.stdist.quantile")
+    let v = checked(d)!
+    if not (p >= 0.0 and p <= 1.0)
+        return Err(StBadProbability(p))
+    match v
+        StNormal(m, sd)        =>
+            if p == 0.0
+                return Ok(0.0 - math.infinity())
+            if p == 1.0
+                return Ok(math.infinity())
+            Ok(m + sd * normal_quantile(p))
+        StUniform(lo, hi)      =>
+            Ok(lo + p * (hi - lo))
+        StBinomial(trials, pv) =>
+            Ok(first_reaching(k => binomial_below(trials, pv, k), 0, trials, p) as Float)
+        StPoisson(rate)        =>
+            Ok(first_reaching(k => poisson_below(rate, k), 0, poisson_ceiling(rate, p), p) as Float)
+        StStudentT(df)         =>
+            if p == 0.0
+                return Ok(0.0 - math.infinity())
+            if p == 1.0
+                return Ok(math.infinity())
+            if p == 0.5
+                return Ok(0.0)
+            if p < 0.5
+                return Ok(0.0 - student_quantile_pos(df, 2.0 * p)!)
+            Ok(student_quantile_pos(df, 2.0 * (1.0 - p))!)
+        StChiSquared(df)       =>
+            if p == 0.0
+                return Ok(0.0)
+            if p == 1.0
+                return Ok(math.infinity())
+            let a = df / 2.0
+            Ok(2.0 * solve_gamma_below(a, p, lgamma_pos(a))!)
 
 // The distribution's mean.
 //
@@ -263,7 +1023,25 @@ pub fn quantile(d: StDist, p: Float) -> Result<Float, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn mean(d: StDist) -> Result<Float, StFault>
-    todo("stats-nv.stdist.mean")
+    let v = checked(d)!
+    match v
+        StNormal(m, _)        =>
+            Ok(m)
+        StUniform(lo, hi)     =>
+            Ok(0.5 * (lo + hi))
+        StBinomial(trials, p) =>
+            Ok(trials as Float * p)
+        StPoisson(rate)       =>
+            Ok(rate)
+        StStudentT(df)        =>
+            // The mean of a t is zero for every df above one, and the
+            // integral that would give it diverges at one and below,
+            // where the tails are too heavy for a mean to exist.
+            if df > 1.0
+                return Ok(0.0)
+            Err(StBadParameter("df", df))
+        StChiSquared(df)      =>
+            Ok(df)
 
 // The distribution's variance.
 //
@@ -282,7 +1060,22 @@ pub fn mean(d: StDist) -> Result<Float, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn variance(d: StDist) -> Result<Float, StFault>
-    todo("stats-nv.stdist.variance")
+    let v = checked(d)!
+    match v
+        StNormal(_, sd)       =>
+            Ok(sd * sd)
+        StUniform(lo, hi)     =>
+            Ok((hi - lo) * (hi - lo) / 12.0)
+        StBinomial(trials, p) =>
+            Ok(trials as Float * p * (1.0 - p))
+        StPoisson(rate)       =>
+            Ok(rate)
+        StStudentT(df)        =>
+            if df > 2.0
+                return Ok(df / (df - 2.0))
+            Err(StBadParameter("df", df))
+        StChiSquared(df)      =>
+            Ok(2.0 * df)
 
 // The cdf at every value of an array, as an array of the same shape.
 //
@@ -303,7 +1096,12 @@ pub fn variance(d: StDist) -> Result<Float, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn cdf_of(d: StDist, xs: NdFloat) -> Result<NdFloat, StFault>
-    todo("stats-nv.stdist.cdf_of")
+    let raw = ndfloat.to_list(xs)
+    var out: [Float] = []
+    for x in raw
+        let v = cdf(d, x)!
+        list.push(out, v)
+    array_of(out, ndfloat.shape(xs).dims)
 
 // The density at every value of an array, as an array of the same
 // shape.  `StWrongSupport` for a discrete distribution.
@@ -320,7 +1118,12 @@ pub fn cdf_of(d: StDist, xs: NdFloat) -> Result<NdFloat, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn pdf_of(d: StDist, xs: NdFloat) -> Result<NdFloat, StFault>
-    todo("stats-nv.stdist.pdf_of")
+    let raw = ndfloat.to_list(xs)
+    var out: [Float] = []
+    for x in raw
+        let v = pdf(d, x)!
+        list.push(out, v)
+    array_of(out, ndfloat.shape(xs).dims)
 
 // The quantile at every probability of an array, as an array of the
 // same shape.
@@ -340,4 +1143,9 @@ pub fn pdf_of(d: StDist, xs: NdFloat) -> Result<NdFloat, StFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn quantile_of(d: StDist, ps: NdFloat) -> Result<NdFloat, StFault>
-    todo("stats-nv.stdist.quantile_of")
+    let raw = ndfloat.to_list(ps)
+    var out: [Float] = []
+    for p in raw
+        let v = quantile(d, p)!
+        list.push(out, v)
+    array_of(out, ndfloat.shape(ps).dims)

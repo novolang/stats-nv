@@ -1,0 +1,778 @@
+// stats_edge_tests.nv — the refusals, the boundaries and the far
+// arguments the three API suites leave out.
+//
+// The API suites pin what each function answers when it is asked
+// properly.  This one pins the other half of the contract: an input
+// fault is a VALUE, so every refusal is reached and matched on rather
+// than assumed, and the branches a well-behaved sample never takes are
+// exercised too — a far tail, a count in the millions, a table with a
+// zero total, a sample carrying a NaN.
+//
+// A file of its own rather than more cases in the three: those belong
+// to the interface release and these tests are about its edges.
+
+use std.test
+use std.math
+use std.str
+use stfault
+use stsummary
+use stdist
+use sttest
+use stdraw
+use ndfloat
+use ndint
+
+// A rank-1 sample over `values`.
+//
+// Built as a literal, like the three API suites do, so nothing here
+// depends on `of_list` accepting a shape this file chose.
+fn sample(values: [Float]) -> NdFloat
+    NdFloat { data: values,
+        shape: NdShape { dims: [list.len(values)], strides: [1] },
+        offset: 0 }
+
+// A rank-2 array over `values`, row-major.
+fn table(rows: Int, cols: Int, values: [Float]) -> NdFloat
+    NdFloat { data: values,
+        shape: NdShape { dims: [rows, cols], strides: [cols, 1] },
+        offset: 0 }
+
+// Minus one, written as a subtraction because there is no unary minus.
+fn negative_one() -> Float
+    0.0 - 1.0
+
+// ── The fault type ───────────────────────────────────────────────────
+
+@test
+fn test_every_fault_prints_its_own_sentence() [io]
+    test.case("the sample faults")
+    let a = StEmptySample("mean")
+    test.assert_eq_str(a.message(), "mean of an empty sample has no value")
+    let b = StSampleTooSmall("a t test", 2, 1)
+    test.assert_eq_str(b.message(), "a t test needs 2 value(s) and the sample has 1")
+    let c = StNoVariance("a correlation")
+    test.assert_eq_str(c.message(), "a correlation is undefined for a sample whose values are all equal")
+    let d = StLengthMismatch(3, 2)
+    test.assert_eq_str(d.message(), "two samples of 3 and 2 value(s) cannot be paired")
+    let e = StNotVector("mean", 2)
+    test.assert_eq_str(e.message(), "mean needs a sample, not an array of rank 2")
+
+    test.case("the parameter faults, whose payload is a Float")
+    let neg = negative_one()
+    let f = StBadParameter("sd", neg)
+    test.assert_eq_str(f.message(), "sd is not a legal parameter at ${neg}")
+    let g = StBadProbability(1.5)
+    test.assert_eq_str(g.message(), "a probability of 1.5 is outside 0 to 1")
+    let negq = 0.0 - 0.25
+    let h = StBadQuantile(negq)
+    test.assert_eq_str(h.message(), "a quantile of ${negq} is outside 0 to 1")
+    let i = StWrongSupport("pdf")
+    test.assert_eq_str(i.message(), "pdf does not apply to this distribution")
+
+    test.case("the seam carries the array's own sentence")
+    match ndfloat.of_list([1.0, 2.0], [3])
+        Ok(_)      => test.fail("a mismatched shape was accepted")
+        Err(fault) =>
+            let wrapped = StArrayFault(fault)
+            let msg = wrapped.message()
+            test.assert(str.starts_with(msg, "the array underneath: "))
+            test.assert(str.len(msg) > str.len("the array underneath: "))
+
+// ── The sample statistics ────────────────────────────────────────────
+
+@test
+fn test_stsummary_refusals_are_values() [io]
+    let empty = sample([])
+    let pair = sample([1.0, 2.0])
+    let single = sample([2.0])
+    let constant = sample([2.0, 2.0, 2.0])
+
+    test.case("an empty sample has no quantile and no variance")
+    match stsummary.quantile(empty, 0.5)
+        Ok(_)  => test.fail("an empty quantile answered")
+        Err(e) =>
+            match e
+                StEmptySample(what) => test.assert(what == "quantile")
+                _                   => test.fail("an empty quantile reported something else")
+    match stsummary.variance(empty, 0)
+        Ok(_)  => test.fail("an empty variance answered")
+        Err(e) =>
+            match e
+                StEmptySample(what) => test.assert(what == "variance")
+                _                   => test.fail("an empty variance reported something else")
+
+    test.case("a covariance needs a value and a ddof it can divide by")
+    match stsummary.covariance(empty, empty, 0)
+        Ok(_)  => test.fail("a covariance of nothing answered")
+        Err(e) =>
+            match e
+                StEmptySample(what) => test.assert(what == "covariance")
+                _                   => test.fail("an empty covariance reported something else")
+    match stsummary.covariance(pair, empty, 0)
+        Ok(_)  => test.fail("a 2 and a 0 covaried")
+        Err(e) =>
+            match e
+                StLengthMismatch(left, right) =>
+                    test.assert(left == 2 and right == 0)
+                _                             => test.fail("a covariance of two lengths reported something else")
+    match stsummary.covariance(single, single, 1)
+        Ok(_)  => test.fail("a covariance with no degrees left answered")
+        Err(e) =>
+            match e
+                StSampleTooSmall(what, want, got) =>
+                    test.assert(what == "covariance" and want == 2 and got == 1)
+                _                                 => test.fail("a too-short covariance reported something else")
+
+    test.case("a correlation checks its two lengths and its spread")
+    match stsummary.correlation(pair, empty)
+        Ok(_)  => test.fail("a correlation of two lengths answered")
+        Err(e) =>
+            match e
+                StLengthMismatch(left, right) =>
+                    test.assert(left == 2 and right == 0)
+                _                             => test.fail("a length mismatch reported something else")
+    match stsummary.correlation(empty, empty)
+        Ok(_)  => test.fail("a correlation of nothing answered")
+        Err(e) =>
+            match e
+                StEmptySample(what) => test.assert(what == "correlation")
+                _                   => test.fail("an empty correlation reported something else")
+    match stsummary.correlation(constant, sample([1.0, 2.0, 3.0]))
+        Ok(_)  => test.fail("a correlation against a constant answered")
+        Err(e) =>
+            match e
+                StNoVariance(what) =>
+                    test.assert(what == "the left sample of a correlation")
+                _                  => test.fail("a constant correlation reported something else")
+
+    test.case("standardise needs a degree of freedom to divide by")
+    match stsummary.standardise(single, 1)
+        Ok(_)  => test.fail("a standardised single value answered")
+        Err(e) =>
+            match e
+                StSampleTooSmall(what, want, got) =>
+                    test.assert(what == "standardise" and want == 2 and got == 1)
+                _                                 => test.fail("a too-short standardise reported something else")
+
+@test
+fn test_a_nan_is_reported_rather_than_dropped() [io]
+    let with_nan = sample([1.0, math.nan(), 2.0])
+
+    test.case("the summaries of a sample holding one are not numbers")
+    match stsummary.describe(with_nan, 1)
+        Ok(s)  =>
+            test.assert(s.n == 3)
+            test.assert(math.is_nan(s.mean))
+            test.assert(math.is_nan(s.min))
+            test.assert(math.is_nan(s.max))
+        Err(e) => test.fail("describe failed: ${e.message()}")
+
+    test.case("and a sort puts them last, in position order among themselves")
+    match stsummary.sort_positions(with_nan)
+        Ok(p)  =>
+            let positions = ndint.to_list(p)
+            test.assert(positions == [0, 2, 1])
+        Err(e) => test.fail("sort_positions failed: ${e.message()}")
+    match stsummary.sort_positions(sample([math.nan(), 1.0, math.nan()]))
+        Ok(p)  =>
+            let positions = ndint.to_list(p)
+            test.assert(positions == [1, 0, 2])
+        Err(e) => test.fail("sort_positions failed: ${e.message()}")
+
+// ── The distributions ────────────────────────────────────────────────
+
+@test
+fn test_stdist_refuses_a_parameter_outside_its_domain() [io]
+    test.case("a standard deviation at or below zero")
+    match stdist.validate(StNormal(0.0, negative_one()))
+        Ok(_)  => test.fail("a negative standard deviation validated")
+        Err(e) =>
+            match e
+                StBadParameter(what, value) =>
+                    test.assert(what == "sd")
+                    test.assert(value == negative_one())
+                _                           => test.fail("a negative sd reported something else")
+
+    test.case("a uniform whose high bound is not above its low one")
+    match stdist.validate(StUniform(1.0, 1.0))
+        Ok(_)  => test.fail("an empty interval validated")
+        Err(e) =>
+            match e
+                StBadParameter(what, value) =>
+                    test.assert(what == "the high bound of a uniform")
+                    test.assert(value == 1.0)
+                _                           => test.fail("a bad uniform reported something else")
+
+    test.case("a negative trial count, and a probability outside zero to one")
+    match stdist.validate(StBinomial(0 - 1, 0.5))
+        Ok(_)  => test.fail("a negative trial count validated")
+        Err(e) =>
+            match e
+                StBadParameter(what, _) => test.assert(what == "trials")
+                _                       => test.fail("a negative trial count reported something else")
+    match stdist.validate(StBinomial(10, 1.5))
+        Ok(_)  => test.fail("a probability above one validated")
+        Err(e) =>
+            match e
+                StBadParameter(what, value) =>
+                    test.assert(what == "p")
+                    test.assert(value == 1.5)
+                _                           => test.fail("a bad p reported something else")
+
+    test.case("a rate at or below zero")
+    match stdist.validate(StPoisson(0.0))
+        Ok(_)  => test.fail("a zero rate validated")
+        Err(e) =>
+            match e
+                StBadParameter(what, value) =>
+                    test.assert(what == "the rate")
+                    test.assert(value == 0.0)
+                _                           => test.fail("a zero rate reported something else")
+
+    test.case("degrees of freedom at or below zero, both distributions")
+    match stdist.validate(StStudentT(0.0))
+        Ok(_)  => test.fail("zero df validated")
+        Err(e) =>
+            match e
+                StBadParameter(what, _) => test.assert(what == "df")
+                _                       => test.fail("zero df reported something else")
+    match stdist.validate(StChiSquared(negative_one()))
+        Ok(_)  => test.fail("a negative df validated")
+        Err(e) =>
+            match e
+                StBadParameter(what, _) => test.assert(what == "df")
+                _                       => test.fail("a negative df reported something else")
+
+@test
+fn test_stdist_refuses_the_wrong_support() [io]
+    test.case("a density from a discrete distribution")
+    match stdist.pdf(StBinomial(10, 0.5), 5.0)
+        Ok(_)  => test.fail("a binomial answered a density")
+        Err(e) =>
+            match e
+                StWrongSupport(what) => test.assert(what == "pdf")
+                _                    => test.fail("a binomial density reported something else")
+    match stdist.pdf(StPoisson(3.0), 2.0)
+        Ok(_)  => test.fail("a Poisson answered a density")
+        Err(e) =>
+            match e
+                StWrongSupport(what) => test.assert(what == "pdf")
+                _                    => test.fail("a Poisson density reported something else")
+
+    test.case("a mass from each continuous distribution")
+    match stdist.pmf(StNormal(0.0, 1.0), 0)
+        Ok(_)  => test.fail("a normal answered a mass")
+        Err(e) =>
+            match e
+                StWrongSupport(what) => test.assert(what == "pmf")
+                _                    => test.fail("a normal mass reported something else")
+    match stdist.pmf(StUniform(0.0, 1.0), 0)
+        Ok(_)  => test.fail("a uniform answered a mass")
+        Err(e) =>
+            match e
+                StWrongSupport(what) => test.assert(what == "pmf")
+                _                    => test.fail("a uniform mass reported something else")
+    match stdist.pmf(StStudentT(3.0), 0)
+        Ok(_)  => test.fail("a t answered a mass")
+        Err(e) =>
+            match e
+                StWrongSupport(what) => test.assert(what == "pmf")
+                _                    => test.fail("a t mass reported something else")
+    match stdist.pmf(StChiSquared(3.0), 0)
+        Ok(_)  => test.fail("a chi-squared answered a mass")
+        Err(e) =>
+            match e
+                StWrongSupport(what) => test.assert(what == "pmf")
+                _                    => test.fail("a chi-squared mass reported something else")
+
+@test
+fn test_stdist_densities_at_their_edges() [io]
+    test.case("a uniform outside its interval answers zero")
+    match stdist.pdf(StUniform(0.0, 2.0), negative_one())
+        Ok(v)  => test.assert(v == 0.0)
+        Err(e) => test.fail("pdf failed: ${e.message()}")
+    match stdist.pdf(StUniform(0.0, 2.0), 3.0)
+        Ok(v)  => test.assert(v == 0.0)
+        Err(e) => test.fail("pdf failed: ${e.message()}")
+    match stdist.pdf(StUniform(0.0, 2.0), 1.0)
+        Ok(v)  => test.assert(v == 0.5)
+        Err(e) => test.fail("pdf failed: ${e.message()}")
+
+    test.case("the t density at its centre is two over pi root three")
+    match stdist.pdf(StStudentT(3.0), 0.0)
+        Ok(v)  => test.assert_approx(v, 0.3675525969478614, 1e-15)
+        Err(e) => test.fail("pdf failed: ${e.message()}")
+
+    test.case("a chi-squared density below zero is zero, not an error")
+    match stdist.pdf(StChiSquared(3.0), negative_one())
+        Ok(v)  => test.assert(v == 0.0)
+        Err(e) => test.fail("pdf failed: ${e.message()}")
+
+    test.case("the chi-squared density at zero, in its three cases")
+    match stdist.pdf(StChiSquared(3.0), 0.0)
+        Ok(v)  => test.assert(v == 0.0)
+        Err(e) => test.fail("pdf failed: ${e.message()}")
+    match stdist.pdf(StChiSquared(2.0), 0.0)
+        Ok(v)  => test.assert(v == 0.5)
+        Err(e) => test.fail("pdf failed: ${e.message()}")
+    match stdist.pdf(StChiSquared(1.0), 0.0)
+        Ok(v)  => test.assert(math.is_inf(v))
+        Err(e) => test.fail("pdf failed: ${e.message()}")
+    match stdist.pdf(StChiSquared(2.0), 2.0)
+        Ok(v)  => test.assert_approx(v, 0.18393972058572117, 1e-15)
+        Err(e) => test.fail("pdf failed: ${e.message()}")
+
+@test
+fn test_stdist_masses_at_their_edges() [io]
+    test.case("a binomial with p at an end is deterministic")
+    match stdist.pmf(StBinomial(10, 0.0), 0)
+        Ok(v)  => test.assert(v == 1.0)
+        Err(e) => test.fail("pmf failed: ${e.message()}")
+    match stdist.pmf(StBinomial(10, 0.0), 3)
+        Ok(v)  => test.assert(v == 0.0)
+        Err(e) => test.fail("pmf failed: ${e.message()}")
+    match stdist.pmf(StBinomial(10, 1.0), 10)
+        Ok(v)  => test.assert(v == 1.0)
+        Err(e) => test.fail("pmf failed: ${e.message()}")
+    match stdist.pmf(StBinomial(10, 1.0), 9)
+        Ok(v)  => test.assert(v == 0.0)
+        Err(e) => test.fail("pmf failed: ${e.message()}")
+
+    test.case("a count outside the support is zero, not an error")
+    match stdist.pmf(StBinomial(10, 0.5), 0 - 1)
+        Ok(v)  => test.assert(v == 0.0)
+        Err(e) => test.fail("pmf failed: ${e.message()}")
+    match stdist.pmf(StBinomial(10, 0.5), 11)
+        Ok(v)  => test.assert(v == 0.0)
+        Err(e) => test.fail("pmf failed: ${e.message()}")
+    match stdist.pmf(StPoisson(3.0), 0 - 1)
+        Ok(v)  => test.assert(v == 0.0)
+        Err(e) => test.fail("pmf failed: ${e.message()}")
+
+    test.case("a Poisson mass in the middle")
+    match stdist.pmf(StPoisson(3.0), 2)
+        Ok(v)  => test.assert_approx(v, 0.22404180765538775, 1e-15)
+        Err(e) => test.fail("pmf failed: ${e.message()}")
+
+@test
+fn test_stdist_cumulative_at_the_ends_of_support() [io]
+    test.case("a uniform cumulative and tail, at both ends and inside")
+    match stdist.cdf(StUniform(0.0, 2.0), negative_one())
+        Ok(p)  => test.assert(p == 0.0)
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+    match stdist.cdf(StUniform(0.0, 2.0), 3.0)
+        Ok(p)  => test.assert(p == 1.0)
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+    match stdist.tail(StUniform(0.0, 2.0), negative_one())
+        Ok(p)  => test.assert(p == 1.0)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+    match stdist.tail(StUniform(0.0, 2.0), 3.0)
+        Ok(p)  => test.assert(p == 0.0)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+    match stdist.tail(StUniform(0.0, 2.0), 1.0)
+        Ok(p)  => test.assert(p == 0.5)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+
+    test.case("a binomial cumulative at both ends, and in the middle")
+    match stdist.cdf(StBinomial(10, 0.5), negative_one())
+        Ok(p)  => test.assert(p == 0.0)
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+    match stdist.cdf(StBinomial(10, 0.5), 10.0)
+        Ok(p)  => test.assert(p == 1.0)
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+    match stdist.tail(StBinomial(10, 0.5), negative_one())
+        Ok(p)  => test.assert(p == 1.0)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+    match stdist.tail(StBinomial(10, 0.5), 10.0)
+        Ok(p)  => test.assert(p == 0.0)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+    match stdist.tail(StBinomial(10, 0.5), 5.0)
+        Ok(p)  => test.assert_approx(p, 0.376953125, 1e-15)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+
+    test.case("a deterministic binomial's cumulative and tail are certain")
+    match stdist.cdf(StBinomial(10, 0.0), 5.0)
+        Ok(p)  => test.assert(p == 1.0)
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+    match stdist.tail(StBinomial(10, 1.0), 5.0)
+        Ok(p)  => test.assert(p == 1.0)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+
+    test.case("a Poisson cumulative and tail below zero")
+    match stdist.cdf(StPoisson(3.0), negative_one())
+        Ok(p)  => test.assert(p == 0.0)
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+    match stdist.tail(StPoisson(3.0), negative_one())
+        Ok(p)  => test.assert(p == 1.0)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+
+    test.case("a t cumulative at zero and on both sides")
+    match stdist.cdf(StStudentT(3.0), 0.0)
+        Ok(p)  => test.assert(p == 0.5)
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+    match stdist.cdf(StStudentT(3.0), 1.0)
+        Ok(p)  => test.assert_approx(p, 0.8044988905221147, 1e-15)
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+    match stdist.cdf(StStudentT(3.0), negative_one())
+        Ok(p)  => test.assert_approx(p, 0.1955011094778853, 1e-15)
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+    match stdist.tail(StStudentT(3.0), 0.0)
+        Ok(p)  => test.assert(p == 0.5)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+    match stdist.tail(StStudentT(3.0), 1.0)
+        Ok(p)  => test.assert_approx(p, 0.1955011094778853, 1e-15)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+    match stdist.tail(StStudentT(3.0), negative_one())
+        Ok(p)  => test.assert_approx(p, 0.8044988905221147, 1e-15)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+
+    test.case("a normal tail below the mean, where the complement is exact")
+    match stdist.tail(StNormal(0.0, 1.0), negative_one())
+        Ok(p)  => test.assert_approx(p, 0.8413447460685429, 1e-15)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+
+    test.case("a chi-squared cumulative on both incomplete-gamma branches")
+    match stdist.cdf(StChiSquared(4.0), 1.0)
+        Ok(p)  => test.assert_approx(p, 0.09020401043104986, 1e-15)
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+    match stdist.cdf(StChiSquared(4.0), 10.0)
+        Ok(p)  => test.assert_approx(p, 0.9595723180054871, 1e-15)
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+    match stdist.tail(StChiSquared(4.0), 10.0)
+        Ok(p)  => test.assert_approx(p, 0.040427681994512805, 1e-15)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+
+    test.case("a Poisson cumulative and tail in the middle")
+    match stdist.cdf(StPoisson(3.0), 2.0)
+        Ok(p)  => test.assert_approx(p, 0.42319008112684353, 1e-15)
+        Err(e) => test.fail("cdf failed: ${e.message()}")
+    match stdist.tail(StPoisson(3.0), 2.0)
+        Ok(p)  => test.assert_approx(p, 0.5768099188731565, 1e-15)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+
+@test
+fn test_stdist_quantiles_at_the_ends_and_the_median() [io]
+    test.case("a normal quantile at zero and one is infinite")
+    match stdist.quantile(StNormal(0.0, 1.0), 0.0)
+        Ok(v)  => test.assert(math.is_inf(v) and v < 0.0)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+    match stdist.quantile(StNormal(0.0, 1.0), 1.0)
+        Ok(v)  => test.assert(math.is_inf(v) and v > 0.0)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+
+    test.case("a uniform quantile interpolates across its interval")
+    match stdist.quantile(StUniform(0.0, 2.0), 0.25)
+        Ok(v)  => test.assert(v == 0.5)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+
+    test.case("a t quantile at zero, one, the median and both sides")
+    match stdist.quantile(StStudentT(3.0), 0.0)
+        Ok(v)  => test.assert(math.is_inf(v) and v < 0.0)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+    match stdist.quantile(StStudentT(3.0), 1.0)
+        Ok(v)  => test.assert(math.is_inf(v) and v > 0.0)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+    match stdist.quantile(StStudentT(3.0), 0.5)
+        Ok(v)  => test.assert(v == 0.0)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+    match stdist.quantile(StStudentT(3.0), 0.25)
+        Ok(v)  => test.assert_approx(v, 0.0 - 0.7648923284043452, 1e-14)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+    match stdist.quantile(StStudentT(3.0), 0.75)
+        Ok(v)  => test.assert_approx(v, 0.7648923284043452, 1e-14)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+
+    test.case("a chi-squared quantile, whose inverse is a gamma")
+    match stdist.quantile(StChiSquared(2.0), 0.0)
+        Ok(v)  => test.assert(v == 0.0)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+    match stdist.quantile(StChiSquared(2.0), 1.0)
+        Ok(v)  => test.assert(math.is_inf(v))
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+    match stdist.quantile(StChiSquared(2.0), 0.5)
+        Ok(v)  => test.assert_approx(v, 1.3862943611198906, 1e-12)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+
+    test.case("a Poisson quantile counts up through the ceiling")
+    match stdist.quantile(StPoisson(3.0), 0.9)
+        Ok(v)  => test.assert(v == 5.0)
+        Err(e) => test.fail("quantile failed: ${e.message()}")
+
+@test
+fn test_stdist_means_and_variances_of_all_six() [io]
+    test.case("the means")
+    match stdist.mean(StNormal(2.5, 1.0))
+        Ok(v)  => test.assert(v == 2.5)
+        Err(e) => test.fail("mean failed: ${e.message()}")
+    match stdist.mean(StUniform(1.0, 3.0))
+        Ok(v)  => test.assert(v == 2.0)
+        Err(e) => test.fail("mean failed: ${e.message()}")
+    match stdist.mean(StBinomial(10, 0.3))
+        Ok(v)  => test.assert_approx(v, 3.0, 1e-15)
+        Err(e) => test.fail("mean failed: ${e.message()}")
+    match stdist.mean(StPoisson(4.0))
+        Ok(v)  => test.assert(v == 4.0)
+        Err(e) => test.fail("mean failed: ${e.message()}")
+    match stdist.mean(StStudentT(5.0))
+        Ok(v)  => test.assert(v == 0.0)
+        Err(e) => test.fail("mean failed: ${e.message()}")
+    match stdist.mean(StChiSquared(4.0))
+        Ok(v)  => test.assert(v == 4.0)
+        Err(e) => test.fail("mean failed: ${e.message()}")
+
+    test.case("a t with one degree of freedom has no mean")
+    match stdist.mean(StStudentT(1.0))
+        Ok(_)  => test.fail("a Cauchy answered a mean")
+        Err(e) =>
+            match e
+                StBadParameter(what, value) =>
+                    test.assert(what == "df" and value == 1.0)
+                _                           => test.fail("a meanless t reported something else")
+
+    test.case("the variances")
+    match stdist.variance(StNormal(0.0, 2.0))
+        Ok(v)  => test.assert(v == 4.0)
+        Err(e) => test.fail("variance failed: ${e.message()}")
+    match stdist.variance(StUniform(1.0, 3.0))
+        Ok(v)  => test.assert_approx(v, 0.3333333333333333, 1e-15)
+        Err(e) => test.fail("variance failed: ${e.message()}")
+    match stdist.variance(StBinomial(10, 0.3))
+        Ok(v)  => test.assert_approx(v, 2.1, 1e-15)
+        Err(e) => test.fail("variance failed: ${e.message()}")
+    match stdist.variance(StPoisson(4.0))
+        Ok(v)  => test.assert(v == 4.0)
+        Err(e) => test.fail("variance failed: ${e.message()}")
+    match stdist.variance(StStudentT(5.0))
+        Ok(v)  => test.assert_approx(v, 1.6666666666666667, 1e-15)
+        Err(e) => test.fail("variance failed: ${e.message()}")
+    match stdist.variance(StChiSquared(4.0))
+        Ok(v)  => test.assert(v == 8.0)
+        Err(e) => test.fail("variance failed: ${e.message()}")
+
+    test.case("a t with two degrees of freedom has no variance")
+    match stdist.variance(StStudentT(2.0))
+        Ok(_)  => test.fail("a t at two df answered a variance")
+        Err(e) =>
+            match e
+                StBadParameter(what, value) =>
+                    test.assert(what == "df" and value == 2.0)
+                _                           => test.fail("a varianceless t reported something else")
+
+@test
+fn test_stdist_far_arguments() [io]
+    test.case("a binomial count in the millions takes the Stirling branch")
+    match stdist.pmf(StBinomial(1000000, 0.5), 500000)
+        Ok(v)  => test.assert_approx(v, 0.0007978843607874692, 1e-15)
+        Err(e) => test.fail("pmf failed: ${e.message()}")
+
+    test.case("and so does a Poisson count in the millions")
+    match stdist.pmf(StPoisson(1000000.0), 1000000)
+        Ok(v)  => test.assert_approx(v, 0.0003989422468833316, 1e-15)
+        Err(e) => test.fail("pmf failed: ${e.message()}")
+
+    test.case("a normal tail six standard deviations out keeps its digits")
+    match stdist.tail(StNormal(0.0, 1.0), 6.0)
+        Ok(p)  => test.assert_approx(p, 9.865876450376946e-10, 1e-22)
+        Err(e) => test.fail("tail failed: ${e.message()}")
+
+@test
+fn test_stdist_whole_array_forms() [io]
+    let xs = sample([0.0, 1.0])
+
+    test.case("a cumulative over an array, in the array's own shape")
+    match stdist.cdf_of(StNormal(0.0, 1.0), xs)
+        Ok(ps) =>
+            let values = ndfloat.to_list(ps)
+            test.assert(ndfloat.size(ps) == 2)
+            test.assert(values[0] == 0.5)
+            test.assert_approx(values[1], 0.8413447460685429, 1e-15)
+        Err(e) => test.fail("cdf_of failed: ${e.message()}")
+
+    test.case("a density over an array, and its refusal for a discrete one")
+    match stdist.pdf_of(StNormal(0.0, 1.0), xs)
+        Ok(ds) =>
+            let values = ndfloat.to_list(ds)
+            test.assert(ndfloat.size(ds) == 2)
+            test.assert_approx(values[0], 0.3989422804014327, 1e-15)
+            test.assert_approx(values[1], 0.24197072451914337, 1e-15)
+        Err(e) => test.fail("pdf_of failed: ${e.message()}")
+    match stdist.pdf_of(StBinomial(10, 0.5), xs)
+        Ok(_)  => test.fail("a discrete pdf_of answered")
+        Err(e) =>
+            match e
+                StWrongSupport(what) => test.assert(what == "pdf")
+                _                    => test.fail("a discrete pdf_of reported something else")
+
+    test.case("a quantile over an array of probabilities")
+    match ndfloat.of_list([0.5, 0.975], [2])
+        Ok(ps) =>
+            match stdist.quantile_of(StNormal(0.0, 1.0), ps)
+                Ok(vs) =>
+                    let values = ndfloat.to_list(vs)
+                    test.assert(values[0] == 0.0)
+                    test.assert_approx(values[1], 1.9599639845400545, 1e-14)
+                Err(e) => test.fail("quantile_of failed: ${e.message()}")
+        Err(e) => test.fail("of_list failed: ${e.message()}")
+
+// ── The tests ────────────────────────────────────────────────────────
+
+@test
+fn test_sttest_refuses_a_sample_it_cannot_use() [io]
+    let empty = sample([])
+    let single = sample([1.0])
+    let constant = sample([2.0, 2.0, 2.0])
+
+    test.case("a matrix is not a sample")
+    match sttest.t_one_sample(table(2, 2, [1.0, 2.0, 3.0, 4.0]), 2.0, StTwoSided)
+        Ok(_)  => test.fail("a rank-2 array was tested as a sample")
+        Err(e) =>
+            match e
+                StNotVector(what, rank) =>
+                    test.assert(rank == 2)
+                    test.assert(what == "a one-sample t test")
+                _                       => test.fail("a matrix reported something else")
+
+    test.case("a test over nothing, and over a single value")
+    match sttest.t_one_sample(empty, 0.0, StTwoSided)
+        Ok(_)  => test.fail("a test over nothing answered")
+        Err(e) =>
+            match e
+                StEmptySample(_) => test.assert(true)
+                _                => test.fail("an empty test reported something else")
+    match sttest.t_two_sample(single, constant, true, StTwoSided)
+        Ok(_)  => test.fail("a two-sample test on one value answered")
+        Err(e) =>
+            match e
+                StSampleTooSmall(what, want, got) =>
+                    test.assert(what == "a two-sample t test" and want == 2 and got == 1)
+                _                                 => test.fail("a too-short two-sample test reported something else")
+    match sttest.mean_interval(single, 0.95)
+        Ok(_)  => test.fail("an interval over one value answered")
+        Err(e) =>
+            match e
+                StSampleTooSmall(what, want, got) =>
+                    test.assert(what == "a mean interval" and want == 2 and got == 1)
+                _                                 => test.fail("a too-short interval reported something else")
+
+    test.case("two constant samples have no spread to divide by")
+    match sttest.t_two_sample(constant, constant, true, StTwoSided)
+        Ok(_)  => test.fail("two constant samples answered")
+        Err(e) =>
+            match e
+                StNoVariance(what) => test.assert(what == "a two-sample t test")
+                _                  => test.fail("a constant two-sample test reported something else")
+
+@test
+fn test_sttest_lower_tail_and_unchanged_tail() [io]
+    test.case("the lower tail is the cumulative probability itself")
+    match sttest.t_one_sample(sample([1.0, 2.0, 3.0, 4.0]), 2.0, StLower)
+        Ok(r)  =>
+            test.assert_approx(r.p_value, 0.7524873269701445, 1e-12)
+            test.assert(r.tail == StLower)
+        Err(e) => test.fail("a lower-tail test failed: ${e.message()}")
+
+    test.case("asking for the tail a result already has answers it unchanged")
+    match sttest.t_one_sample(sample([1.0, 2.0, 3.0, 4.0]), 2.0, StLower)
+        Ok(r)  =>
+            match sttest.at_tail(r, StLower)
+                Ok(u)  =>
+                    test.assert(u.p_value == r.p_value)
+                    test.assert(u.statistic == r.statistic)
+                Err(e) => test.fail("at_tail failed: ${e.message()}")
+        Err(e) => test.fail("a lower-tail test failed: ${e.message()}")
+
+@test
+fn test_sttest_chi_squared_refusals() [io]
+    test.case("a goodness-of-fit test with no degrees of freedom left")
+    match sttest.chi_squared_fit(sample([1.0, 2.0, 3.0]), sample([1.0, 2.0, 3.0]), 2)
+        Ok(_)  => test.fail("a test with zero degrees of freedom answered")
+        Err(e) =>
+            match e
+                StBadParameter(what, value) =>
+                    test.assert(what == "the degrees of freedom" and value == 0.0)
+                _                           => test.fail("a zero-df fit reported something else")
+
+    test.case("a contingency table whose grand total is zero")
+    match sttest.chi_squared_independence(table(2, 2, [0.0, 0.0, 0.0, 0.0]))
+        Ok(_)  => test.fail("an empty table answered")
+        Err(e) =>
+            match e
+                StEmptySample(what) => test.assert(what == "a contingency table")
+                _                   => test.fail("an empty table reported something else")
+
+@test
+fn test_ks_two_sample_walks_both_orders() [io]
+    test.case("the statistic does not depend on which sample is named first")
+    match sttest.ks_two_sample(sample([1.0, 2.0, 3.0]), sample([4.0, 5.0, 6.0]))
+        Ok(r)  =>
+            test.assert(r.statistic > 0.0)
+        Err(e) => test.fail("ks_two_sample failed: ${e.message()}")
+    match sttest.ks_two_sample(sample([4.0, 5.0, 6.0]), sample([1.0, 2.0, 3.0]))
+        Ok(s)  =>
+            match sttest.ks_two_sample(sample([1.0, 2.0, 3.0]), sample([4.0, 5.0, 6.0]))
+                Ok(r)  => test.assert_approx(r.statistic, s.statistic, 1e-15)
+                Err(e) => test.fail("ks_two_sample failed: ${e.message()}")
+        Err(e) => test.fail("ks_two_sample failed: ${e.message()}")
+
+// ── The draws ────────────────────────────────────────────────────────
+
+@test
+fn test_stdraw_refusals_are_values() [io]
+    test.case("a shuffle of a negative size")
+    match stdraw.shuffle_positions(0 - 1, [])
+        Ok(_)  => test.fail("a negative shuffle answered")
+        Err(e) =>
+            match e
+                StBadParameter(what, value) =>
+                    test.assert(what == "the size of a shuffle" and value == negative_one())
+                _                           => test.fail("a negative shuffle reported something else")
+
+    test.case("a shuffle of nothing is empty rather than refused")
+    match stdraw.shuffle_positions(0, [])
+        Ok(p)  => test.assert(ndint.size(p) == 0)
+        Err(e) => test.fail("shuffle_positions(0) failed: ${e.message()}")
+
+    test.case("a bootstrap of nothing, of a negative count, and short")
+    match stdraw.bootstrap_positions(0, 1, [0.5])
+        Ok(_)  => test.fail("a bootstrap of nothing answered")
+        Err(e) =>
+            match e
+                StEmptySample(what) => test.assert(what == "a bootstrap")
+                _                   => test.fail("an empty bootstrap reported something else")
+    match stdraw.bootstrap_positions(3, 0 - 1, [])
+        Ok(_)  => test.fail("a negative draw count answered")
+        Err(e) =>
+            match e
+                StBadParameter(what, value) =>
+                    test.assert(what == "the number of draws" and value == negative_one())
+                _                           => test.fail("a negative draw count reported something else")
+    match stdraw.bootstrap_positions(3, 2, [0.5])
+        Ok(_)  => test.fail("a bootstrap short of uniforms answered")
+        Err(e) =>
+            match e
+                StSampleTooSmall(what, want, got) =>
+                    test.assert(what == "a bootstrap" and want == 2 and got == 1)
+                _                                 => test.fail("a short bootstrap reported something else")
+
+    test.case("a subsample of a negative pool, a negative count, and short")
+    match stdraw.sample_positions(0 - 1, 0, [])
+        Ok(_)  => test.fail("a negative pool answered")
+        Err(e) =>
+            match e
+                StBadParameter(what, value) =>
+                    test.assert(what == "the size of the pool" and value == negative_one())
+                _                           => test.fail("a negative pool reported something else")
+    match stdraw.sample_positions(3, 0 - 1, [])
+        Ok(_)  => test.fail("a negative take answered")
+        Err(e) =>
+            match e
+                StBadParameter(what, value) =>
+                    test.assert(what == "the number to take" and value == negative_one())
+                _                           => test.fail("a negative take reported something else")
+    match stdraw.sample_positions(3, 2, [0.5])
+        Ok(_)  => test.fail("a subsample short of uniforms answered")
+        Err(e) =>
+            match e
+                StSampleTooSmall(what, want, got) =>
+                    test.assert(what == "a subsample" and want == 2 and got == 1)
+                _                                 => test.fail("a short subsample reported something else")

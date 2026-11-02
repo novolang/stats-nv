@@ -1,9 +1,6 @@
 // sttest_tests.nv — the API suite for the hypothesis tests, and for
 // sampling from handed-in entropy.
 //
-// RED ON PURPOSE: every body is a `todo()`, so each assertion reaches
-// `not implemented: stats-nv.<module>.<fn>`.
-//
 // Two things are being pinned down.  A test returns a VALUE — the
 // statistic, the degrees of freedom, the p-value, the tail and the
 // reference distribution — and never prints, so a caller decides both

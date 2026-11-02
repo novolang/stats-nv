@@ -5,6 +5,35 @@ All notable changes to stats-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.0 — 2026-10-10
+
+The implementation lands.  Every `todo()` in the five modules is a
+body and `stability` moves from `draft` to `"experimental"`.  The four
+test files were written first and are the specification the bodies were
+written to; all of them pass.
+
+### Added
+
+- The bodies of `stsummary`, `stdist`, `stdraw` and `sttest`.  The
+  numerics are the reference's: `erfc` from its series and its
+  continued fraction, the incomplete gamma and beta by modified Lentz,
+  and a quantile by bisection down to adjacent floats.  A tail is
+  computed as a tail rather than as one minus a cumulative, so a
+  p-value six standard deviations out keeps its digits.
+- `tests/stats_edge_tests.nv` — the other half of the contract: every
+  `StFault` variant and the sentence it prints, every refusal the API
+  suites do not reach, and the arguments a well-behaved sample never
+  takes, from a binomial count in the millions to a table whose grand
+  total is zero.
+- `// cov: skip` markers on the guards no input can reach: the
+  convergence caps and the Lentz floors in the error, gamma and beta
+  functions, whose loops exit long before their bounds.
+
+### Changed
+
+- `novo` floor raised to `>= 0.20.2`, the compiler the implementation
+  was built and tested against.
+
 ## 0.0.3 — 2026-09-28
 
 The dependency ranges move to the dependencies' current releases.  A

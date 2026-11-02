@@ -1,10 +1,7 @@
 // stsummary_tests.nv — the API suite for the sample statistics.
 //
-// RED ON PURPOSE, like every suite in this package: the bodies are
-// `todo()`, so each assertion reaches `not implemented:
-// stats-nv.stsummary.<fn>`.  `novo test tests/stsummary_tests.nv
-// --isolate` gives every `@test` its own process and names the
-// function it stopped at.
+// `novo test tests/stsummary_tests.nv --isolate` gives every `@test`
+// its own process, so a failure names the function it stopped at.
 //
 // The two cases worth reading before the rest are `ddof` — 0 is the
 // population statistic and 1 the sample one, and this package has no

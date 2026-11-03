@@ -19,7 +19,7 @@ category    = "science"
 tags        = ["statistics", "scipy", "distributions", "hypothesis-test", "science"]
 repository  = "https://github.com/novolang/stats-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.20.2"
+novo        = ">= 0.23.0"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
